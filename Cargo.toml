@@ -1,0 +1,44 @@
+[package]
+name = "hardfold"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Finds duplicate files in directory trees and safely replaces them by hard links"
+license = "MIT"
+repository = "https://github.com/umpty/hardfold"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "deny"
+non_ascii_idents = "warn"
+trivial_numeric_casts = "warn"
+unreachable_pub = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+get_unwrap = "warn"
+mem_forget = "warn"
+panic_in_result_fn = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+rc_mutex = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+unwrap_in_result = "warn"
+unwrap_used = "warn"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "debuginfo"

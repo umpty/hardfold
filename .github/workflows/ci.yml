@@ -1,0 +1,36 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  repo:
+    uses: umpty/.github/.github/workflows/repo.yml@main
+  check:
+    if: ${{ !cancelled() }}
+    needs: repo
+    uses: umpty/.github/.github/workflows/rust.yml@main
+    with:
+      os: ${{ needs.repo.outputs.os }}
+      packages: ${{ needs.repo.outputs.packages }}
+  gate:
+    if: ${{ always() }}
+    needs: [repo, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: test "$REPO" = success && test "$CHECK" = success
+        env:
+          REPO: ${{ needs.repo.result }}
+          CHECK: ${{ needs.check.result }}

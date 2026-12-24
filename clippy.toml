@@ -1,0 +1,13 @@
+allow-print-in-tests = true
+allow-unwrap-in-tests = true
+avoid-breaking-exported-api = false
+disallowed-methods = [
+    { path = "reqwest::ClientBuilder::danger_accept_invalid_certs", allow-invalid = true },
+    { path = "reqwest::ClientBuilder::danger_accept_invalid_hostnames", allow-invalid = true },
+    { path = "reqwest::ClientBuilder::tls_danger_accept_invalid_certs", allow-invalid = true },
+    { path = "reqwest::ClientBuilder::tls_danger_accept_invalid_hostnames", allow-invalid = true },
+    { path = "reqwest::blocking::ClientBuilder::danger_accept_invalid_certs", allow-invalid = true },
+    { path = "reqwest::blocking::ClientBuilder::danger_accept_invalid_hostnames", allow-invalid = true },
+    { path = "reqwest::blocking::ClientBuilder::tls_danger_accept_invalid_certs", allow-invalid = true },
+    { path = "reqwest::blocking::ClientBuilder::tls_danger_accept_invalid_hostnames", allow-invalid = true },
+]

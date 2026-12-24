@@ -1,0 +1,17 @@
+.cargo/config.toml
+.editorconfig
+.gitattributes
+.github/dependabot.yml
+.github/managed
+.github/notices.sh
+.github/notices/Apache-2.0.txt
+.github/notices/MIT.txt
+.github/shipped.sh
+.github/workflows/ci.yml
+.github/workflows/release.yml
+.github/workflows/tag.yml
+LICENSE
+Makefile
+clippy.toml
+deny.toml
+rust-toolchain.toml
