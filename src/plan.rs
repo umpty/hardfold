@@ -115,24 +115,54 @@ fn split(group: &Group, times: Times) -> Plan {
     plan
 }
 
-/// Leaves out the names in directories where nothing can be replaced.
+/// Leaves out a file with a name that cannot be replaced. Replacing the others
+/// would part them from that one.
 fn replaceable(copy: &Copy, problems: &mut Vec<Problem>) -> Option<Copy> {
-    let mut copy = copy.clone();
-    copy.paths.retain(|path| {
-        let needed = Access::WRITE_OK | Access::EXEC_OK;
-        let directory = path.directory_or_current();
-        match accessat(CWD, directory, needed, AtFlags::EACCESS) {
-            Err(error @ (Errno::ACCESS | Errno::PERM | Errno::ROFS)) => {
-                problems.push(Problem::Link {
-                    path: path.to_path_buf(),
-                    source: error.into(),
-                });
-                false
-            }
-            _ => true,
+    for path in &copy.paths {
+        if let Err(error) = can_replace(path, copy.stamp.owner.0) {
+            problems.push(Problem::Link {
+                path: path.to_path_buf(),
+                source: error.into(),
+            });
+            return None;
         }
-    });
-    (!copy.paths.is_empty()).then_some(copy)
+    }
+    Some(copy.clone())
+}
+
+fn can_replace(path: &FilePath, owner: u32) -> Result<(), Errno> {
+    let needed = Access::WRITE_OK | Access::EXEC_OK;
+    let directory = path.directory_or_current();
+    let result = accessat(CWD, directory, needed, AtFlags::EACCESS);
+    match result.and_then(|()| can_remove(path, owner)) {
+        Err(error @ (Errno::ACCESS | Errno::PERM | Errno::ROFS)) => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// In a directory with the sticky bit, only the owner of a file or of the directory
+/// may remove it.
+#[cfg(target_os = "linux")]
+fn can_remove(path: &FilePath, owner: u32) -> Result<(), Errno> {
+    use rustix::fs::{Mode, stat};
+    let user = rustix::process::geteuid();
+    if user.is_root() || user.as_raw() == owner {
+        return Ok(());
+    }
+    let directory = stat(path.directory_or_current())?;
+    let is_sticky = Mode::from_raw_mode(directory.st_mode).contains(Mode::SVTX);
+    if is_sticky && directory.st_uid != user.as_raw() {
+        return Err(Errno::PERM);
+    }
+    Ok(())
+}
+
+/// An access control list can forbid to remove a file that can be linked.
+#[cfg(target_os = "macos")]
+fn can_remove(path: &FilePath, _: u32) -> Result<(), Errno> {
+    /// `_DELETE_OK` in `sys/unistd.h`.
+    const DELETE_OK: Access = Access::from_bits_retain(1 << 12);
+    accessat(CWD, path.to_path_buf(), DELETE_OK, AtFlags::EACCESS)
 }
 
 fn attributes(copy: &Copy) -> Result<Attributes, Problem> {

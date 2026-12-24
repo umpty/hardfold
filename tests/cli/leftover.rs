@@ -237,3 +237,24 @@ fn nothing_is_lost_or_left_when_runs_are_killed() {
     }
     assert!(left_behind > 0, "every run was killed between two files");
 }
+
+#[test]
+fn several_runs_can_clean_up_at_once() {
+    let tree = Tree::new(&[("a", "text")]);
+    fs::hard_link(tree.path("a"), tree.path("b")).unwrap();
+    for number in 0..500 {
+        let name = temporary(tree.inode("a"), tree.inode("b"), "b");
+        let name = name.replacen("-0-", &format!("-{number:x}-"), 1);
+        fs::hard_link(tree.path("a"), tree.path(name)).unwrap();
+    }
+    let runs = [(); 4].map(|()| {
+        let mut command = tree.command(&["link", "--yes", "--quiet", "."]);
+        command.stdout(Stdio::null()).stderr(Stdio::piped());
+        command.spawn().unwrap()
+    });
+    for run in runs {
+        let output = run.wait_with_output().unwrap();
+        let errors = String::from_utf8(output.stderr).unwrap();
+        assert_eq!((errors.as_str(), output.status.code()), ("", Some(0)));
+    }
+}

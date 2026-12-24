@@ -31,18 +31,20 @@ impl<'a> Opened<'a> {
                 path: copy.paths[0].to_path_buf(),
                 source,
             })?;
-        let file = copy.open()?;
-        let attributes = Attributes::read(&file).map_err(|source| Problem::Read {
+        let read_error = |source| Problem::Read {
             path: copy.paths[0].to_path_buf(),
             source,
-        })?;
+        };
+        let file = copy.open()?;
+        let stamp = current_stamp(&file).map_err(read_error)?;
+        let attributes = Attributes::read(&file).map_err(read_error)?;
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
         thread::sleep(time_to_settle(copy.stamp.modified, now.unwrap_or_default()));
         Ok(Self {
             copy,
             directory,
             file,
-            stamp: copy.stamp,
+            stamp,
             attributes,
         })
     }
@@ -66,11 +68,18 @@ impl<'a> Opened<'a> {
         self.stamp_after_links().is_some()
     }
 
-    /// Accepts the change time that a new or removed link caused.
-    pub(crate) fn accept_links(&mut self) {
-        if let Some(stamp) = self.stamp_after_links() {
-            self.stamp = stamp;
-        }
+    /// Accepts the change time that a new or removed link caused. Returns false
+    /// when something else changed as well.
+    pub(crate) fn accept_links(&mut self) -> bool {
+        let stamp = self.stamp_after_links();
+        self.stamp = stamp.unwrap_or(self.stamp);
+        stamp.is_some()
+    }
+
+    pub(crate) fn has_same_content(&self) -> bool {
+        current_stamp(&self.file).is_ok_and(|stamp| {
+            (stamp.size, stamp.modified) == (self.stamp.size, self.stamp.modified)
+        })
     }
 
     fn stamp_after_links(&self) -> Option<Stamp> {
@@ -127,7 +136,8 @@ impl Comparer {
         }
     }
 
-    /// Returns nothing when it was asked to stop.
+    /// Whether two files have the same bytes and attributes. Returns nothing when it
+    /// was asked to stop.
     pub(crate) fn is_equal(
         &mut self,
         a: &Opened,
@@ -135,7 +145,7 @@ impl Comparer {
         progress: &Progress,
         should_stop: &impl Fn() -> bool,
     ) -> Result<Option<bool>, Problem> {
-        if a.stamp.size != b.stamp.size {
+        if a.stamp.size != b.stamp.size || a.attributes != b.attributes {
             return Ok(Some(false));
         }
         let mut offset = 0;

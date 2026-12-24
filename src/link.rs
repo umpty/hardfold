@@ -8,12 +8,18 @@
 //! 3. The two names are exchanged in one step.
 //! 4. The replaced file is checked again. It is removed when it is still what
 //!    was compared, and put back when it is not.
+//!
+//! The first time in a directory, the exchange is tried on two names of its own.
 
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io;
 use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, Builder};
 use std::time::{Duration, Instant};
 
@@ -26,7 +32,7 @@ use crate::file::{FilePath, Stamp};
 use crate::leftover::Names;
 use crate::opened::{Comparer, Opened};
 use crate::plan::Class;
-use crate::problem::Problem;
+use crate::problem::{Note, Problem};
 use crate::progress::Progress;
 
 /// Events that may wait for the reporter before the workers pause.
@@ -47,6 +53,7 @@ pub enum Event<'a> {
         /// The space this freed, which is nothing while the file has other names.
         freed: u64,
     },
+    Noted(Note),
     Failed(Problem),
 }
 
@@ -79,7 +86,7 @@ pub fn link<'a>(
     let should_stop = || is_report_broken.load(Ordering::Relaxed) || should_stop();
     let (sender, receiver) = mpsc::sync_channel(QUEUE);
     let next = AtomicUsize::new(0);
-    let names = Names::new();
+    let run = Run::new();
     let mut result = Ok(());
     thread::scope(|scope| {
         let mut has_worker = false;
@@ -89,7 +96,7 @@ pub fn link<'a>(
                 progress,
                 should_stop: &should_stop,
                 events: sender.clone(),
-                names: &names,
+                run: &run,
             };
             let next = &next;
             match Builder::new().spawn_scoped(scope, move || worker.run(classes, next)) {
@@ -118,13 +125,42 @@ pub fn link<'a>(
     result
 }
 
+/// What the workers of one run share.
+struct Run {
+    names: Names,
+    /// Whether files can be replaced in a directory, once that is known.
+    directories: Mutex<HashMap<Arc<Path>, bool>>,
+}
+
+impl Run {
+    fn new() -> Self {
+        Self {
+            names: Names::new(),
+            directories: Mutex::default(),
+        }
+    }
+
+    fn is_open(&self, path: &FilePath) -> Option<bool> {
+        let directories = self.directories.lock();
+        let directories = directories.unwrap_or_else(PoisonError::into_inner);
+        directories.get(&path.directory).copied()
+    }
+
+    /// Returns whether this is new.
+    fn set_open(&self, path: &FilePath, is_open: bool) -> bool {
+        let directories = self.directories.lock();
+        let mut directories = directories.unwrap_or_else(PoisonError::into_inner);
+        directories.insert(Arc::clone(&path.directory), is_open) != Some(is_open)
+    }
+}
+
 /// Links one class after the other.
 struct Worker<'a, 'r, S> {
     comparer: Comparer,
     progress: &'r Progress,
     should_stop: &'r S,
     events: SyncSender<Event<'a>>,
-    names: &'r Names,
+    run: &'r Run,
 }
 
 impl<'a, S: Fn() -> bool> Worker<'a, '_, S> {
@@ -151,6 +187,10 @@ impl<'a, S: Fn() -> bool> Worker<'a, '_, S> {
             if !keep.is_untouched() {
                 return self.send(Event::Failed(keep.copy.changed()));
             }
+            let mut paths = copy.paths.iter();
+            if paths.all(|path| self.run.is_open(path) == Some(false)) {
+                continue;
+            }
             let duplicate = Opened::new(copy).and_then(|duplicate| {
                 let is_equal =
                     self.comparer
@@ -159,8 +199,8 @@ impl<'a, S: Fn() -> bool> Worker<'a, '_, S> {
             });
             match duplicate {
                 Ok((duplicate, Some(true))) => {
-                    if let Some(next) = self.link_copy(&mut keep, duplicate) {
-                        keep = next;
+                    if !self.link_copy(&mut keep, duplicate) {
+                        return;
                     }
                 }
                 Ok((_, Some(false))) => self.send(Event::Failed(copy.changed())),
@@ -170,39 +210,71 @@ impl<'a, S: Fn() -> bool> Worker<'a, '_, S> {
         }
     }
 
-    /// Replaces every name of `duplicate`. Returns the duplicate as the file to
-    /// link to from now on when `keep` cannot have more links.
-    fn link_copy(&self, keep: &mut Opened<'a>, mut duplicate: Opened<'a>) -> Option<Opened<'a>> {
+    /// Replaces every name of `duplicate`, which becomes the file to link to when
+    /// `keep` cannot have more links. Returns whether there is still such a file.
+    fn link_copy(&self, keep: &mut Opened<'a>, mut duplicate: Opened<'a>) -> bool {
         let copy = duplicate.copy;
         for (index, path) in copy.paths.iter().enumerate() {
             if (self.should_stop)() {
                 break;
             }
-            match replace(keep, &mut duplicate, path, self.names, |_| ()) {
+            match replace(keep, &mut duplicate, path, self.run, |_| ()) {
                 Ok(Replaced::Yes) => self.send(Event::Linked {
                     path,
                     target: &keep.copy.paths[0],
                     freed: copy.freed_by(index),
                 }),
-                Ok(Replaced::KeepIsFull) => {
-                    self.send(Event::Failed(Problem::Link {
+                Ok(Replaced::DirectoryIsClosed) => {}
+                Ok(Replaced::FileIsFull) => {
+                    self.send(Event::Noted(Note::Full {
                         path: path.to_path_buf(),
-                        source: Errno::MLINK.into(),
+                        keep: keep.copy.paths[0].to_path_buf(),
                     }));
-                    return duplicate.synced().ok();
+                    return match duplicate.synced() {
+                        Ok(duplicate) => {
+                            *keep = duplicate;
+                            true
+                        }
+                        Err(problem) => {
+                            self.send(Event::Failed(problem));
+                            false
+                        }
+                    };
                 }
-                Err(problem) => self.send(Event::Failed(problem)),
+                Err(problem) => {
+                    let is_new = match problem {
+                        Problem::Locked { .. } | Problem::NoExchange { .. } => {
+                            self.run.set_open(path, false)
+                        }
+                        Problem::Leftover { .. } => {
+                            self.run.set_open(path, false);
+                            true
+                        }
+                        _ => true,
+                    };
+                    if is_new {
+                        self.send(Event::Failed(problem));
+                    }
+                    if !keep.accept_links() {
+                        return false;
+                    }
+                    if !duplicate.accept_links() {
+                        break;
+                    }
+                }
             }
         }
-        None
+        true
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Replaced {
     Yes,
-    /// The file system allows no further link to the kept file.
-    KeepIsFull,
+    /// The file system allows no further link to one of the two files.
+    FileIsFull,
+    /// It is known, and was reported, that nothing can be replaced there.
+    DirectoryIsClosed,
 }
 
 /// The moments between two system calls, for tests that interfere there.
@@ -219,21 +291,27 @@ fn replace(
     keep: &mut Opened,
     duplicate: &mut Opened,
     path: &FilePath,
-    names: &Names,
+    run: &Run,
     mut at: impl FnMut(Moment),
 ) -> Result<Replaced, Problem> {
     let changed = || Problem::Changed {
         path: path.to_path_buf(),
     };
-    let error = |error: Errno| Problem::Link {
-        path: path.to_path_buf(),
-        source: error.into(),
-    };
+    let is_open = run.is_open(path);
+    if is_open == Some(false) {
+        return Ok(Replaced::DirectoryIsClosed);
+    }
     let directory = path.open_directory().map_err(|source| Problem::Link {
         path: path.to_path_buf(),
         source,
     })?;
-    lock(&directory).map_err(error)?;
+    lock(&directory, path)?;
+    if is_open.is_none() {
+        if !try_exchange(keep, duplicate, &directory, path, run)? {
+            return Ok(Replaced::FileIsFull);
+        }
+        run.set_open(path, true);
+    }
 
     at(Moment::BeforeLink);
     if !keep.is_untouched() {
@@ -242,11 +320,9 @@ fn replace(
     if !duplicate.is_untouched() || !duplicate.is_named(&directory, &path.name) {
         return Err(changed());
     }
-    let name = names.next(&keep.stamp, &duplicate.stamp, &path.name);
-    let spare = match Spare::new(keep, &directory, path, name) {
-        Ok(spare) => spare,
-        Err(Errno::MLINK) => return Ok(Replaced::KeepIsFull),
-        Err(cause) => return Err(error(cause)),
+    let name = run.names.next(&keep.stamp, &duplicate.stamp, &path.name);
+    let Some(spare) = Spare::of_kept(keep, &directory, path, name)? else {
+        return Ok(Replaced::FileIsFull);
     };
     if !keep.is_named(&directory, spare.name.as_ref()) {
         spare.remove()?;
@@ -254,20 +330,11 @@ fn replace(
     }
 
     at(Moment::BeforeExchange);
-    let exchanged = exchange(&directory, path, &spare);
+    let exchanged = exchange(&directory, &spare.name, &path.name);
     at(Moment::AfterExchange);
-    match exchanged {
-        Ok(()) => {}
-        Err(cause) if CANNOT_EXCHANGE.contains(&cause) => {
-            spare.remove()?;
-            return Err(Problem::NoExchange {
-                path: path.to_path_buf(),
-            });
-        }
-        Err(cause) => {
-            spare.remove()?;
-            return Err(error(cause));
-        }
+    if let Err(cause) = exchanged {
+        spare.remove()?;
+        return Err(exchange_error(path, cause));
     }
 
     let is_duplicate_untouched = duplicate.is_named(&directory, spare.name.as_ref())
@@ -281,14 +348,16 @@ fn replace(
     if let Err(cause) = removed {
         put_back(&directory, keep, path, spare)?;
         return Err(if is_expected {
-            error(cause)
-        } else if is_duplicate_untouched {
+            link_error(path, cause)
+        } else if !is_duplicate_untouched {
+            changed()
+        } else if keep.has_same_content() {
+            keep.copy.changed()
+        } else {
             Problem::KeptChanged {
                 path: path.to_path_buf(),
                 keep: keep.copy.paths[0].to_path_buf(),
             }
-        } else {
-            changed()
         });
     }
     keep.accept_links();
@@ -296,9 +365,81 @@ fn replace(
     Ok(Replaced::Yes)
 }
 
+/// Exchanges a second name of each file, and removes both names again. Returns
+/// false when one of the files cannot have more names.
+///
+/// The answer of the system is not enough: file systems that a virtual machine
+/// shares with its host are known to report success and to rename the one over the
+/// other. And in some directories a file can be linked but not removed.
+fn try_exchange(
+    keep: &mut Opened,
+    duplicate: &mut Opened,
+    directory: &OwnedFd,
+    path: &FilePath,
+    run: &Run,
+) -> Result<bool, Problem> {
+    let name = || run.names.next(&keep.stamp, &duplicate.stamp, &path.name);
+    let Some(first) = Spare::of_kept(keep, directory, path, name())? else {
+        return Ok(false);
+    };
+    first.remove()?;
+    let Some(first) = Spare::of_kept(keep, directory, path, name())? else {
+        return Ok(false);
+    };
+    let second = match Spare::new((directory, path.name.as_os_str()), directory, path, name()) {
+        Ok(Some(second)) => second,
+        result => {
+            first.remove()?;
+            return result.map(|_| false);
+        }
+    };
+    let are = |a: &Opened, b: &Opened| {
+        a.is_named(directory, first.name.as_ref()) && b.is_named(directory, second.name.as_ref())
+    };
+    let are_named = are(keep, duplicate);
+    let exchanged = if are_named {
+        exchange(directory, &first.name, second.name.as_ref())
+    } else {
+        Ok(())
+    };
+    let are_exchanged = are(duplicate, keep);
+    first.remove()?;
+    second.remove()?;
+    exchanged.map_err(|cause| exchange_error(path, cause))?;
+    if !keep.accept_links() {
+        return Err(keep.copy.changed());
+    }
+    if !are_named || !duplicate.accept_links() {
+        return Err(Problem::Changed {
+            path: path.to_path_buf(),
+        });
+    }
+    if !are_exchanged {
+        return Err(exchange_error(path, Errno::NOTSUP));
+    }
+    Ok(true)
+}
+
+fn link_error(path: &FilePath, error: Errno) -> Problem {
+    Problem::Link {
+        path: path.to_path_buf(),
+        source: error.into(),
+    }
+}
+
+fn exchange_error(path: &FilePath, error: Errno) -> Problem {
+    if CANNOT_EXCHANGE.contains(&error) {
+        Problem::NoExchange {
+            directory: path.directory_or_current().to_owned(),
+        }
+    } else {
+        link_error(path, error)
+    }
+}
+
 /// Shows other runs that a temporary link in this directory is in use, until the
 /// directory is closed. A file system without locks has none to respect.
-fn lock(directory: &OwnedFd) -> Result<(), Errno> {
+fn lock(directory: &OwnedFd, path: &FilePath) -> Result<(), Problem> {
     let start = Instant::now();
     loop {
         match flock(directory, FlockOperation::NonBlockingLockShared) {
@@ -306,7 +447,11 @@ fn lock(directory: &OwnedFd) -> Result<(), Errno> {
             Err(Errno::WOULDBLOCK) if start.elapsed() < PATIENCE => {
                 thread::sleep(Duration::from_millis(1));
             }
-            Err(Errno::WOULDBLOCK) => return Err(Errno::WOULDBLOCK),
+            Err(Errno::WOULDBLOCK) => {
+                return Err(Problem::Locked {
+                    directory: path.directory_or_current().to_owned(),
+                });
+            }
             _ => return Ok(()),
         }
     }
@@ -330,7 +475,7 @@ fn put_back(
     let mut put_last = keep.stamp;
     for _ in 0..ROUNDS {
         let held = spare.stamp().map_err(|error| spare.leftover(error))?;
-        exchange(directory, path, &spare).map_err(|error| spare.leftover(error))?;
+        exchange(directory, &spare.name, &path.name).map_err(|error| spare.leftover(error))?;
         let brought_out = spare.stamp().map_err(|error| spare.leftover(error))?;
         if brought_out.is_same_file(&put_last) {
             return spare.remove();
@@ -340,17 +485,11 @@ fn put_back(
     Err(spare.leftover(Errno::AGAIN))
 }
 
-fn exchange(directory: &OwnedFd, path: &FilePath, spare: &Spare) -> Result<(), Errno> {
-    renameat_with(
-        directory,
-        &spare.name,
-        directory,
-        &path.name,
-        RenameFlags::EXCHANGE,
-    )
+fn exchange(directory: &OwnedFd, a: &str, b: &OsStr) -> Result<(), Errno> {
+    renameat_with(directory, a, directory, b, RenameFlags::EXCHANGE)
 }
 
-/// A temporary second name of the kept file.
+/// A temporary second name of one of the two files.
 struct Spare<'a> {
     directory: &'a OwnedFd,
     path: &'a FilePath,
@@ -358,24 +497,32 @@ struct Spare<'a> {
 }
 
 impl<'a> Spare<'a> {
+    /// Returns nothing when the file cannot have more names.
     fn new(
+        (from, file): (&OwnedFd, &OsStr),
+        directory: &'a OwnedFd,
+        path: &'a FilePath,
+        name: String,
+    ) -> Result<Option<Self>, Problem> {
+        match linkat(from, file, directory, &name, AtFlags::empty()) {
+            Ok(()) => Ok(Some(Self {
+                directory,
+                path,
+                name,
+            })),
+            Err(Errno::MLINK) => Ok(None),
+            Err(cause) => Err(link_error(path, cause)),
+        }
+    }
+
+    fn of_kept(
         keep: &Opened,
         directory: &'a OwnedFd,
         path: &'a FilePath,
         name: String,
-    ) -> Result<Self, Errno> {
-        linkat(
-            &keep.directory,
-            &keep.copy.paths[0].name,
-            directory,
-            &name,
-            AtFlags::empty(),
-        )?;
-        Ok(Self {
-            directory,
-            path,
-            name,
-        })
+    ) -> Result<Option<Self>, Problem> {
+        let file = (&keep.directory, keep.copy.paths[0].name.as_os_str());
+        Self::new(file, directory, path, name)
     }
 
     fn stamp(&self) -> Result<Stamp, Errno> {
@@ -384,7 +531,10 @@ impl<'a> Spare<'a> {
     }
 
     fn remove(self) -> Result<(), Problem> {
-        unlinkat(self.directory, &self.name, AtFlags::empty()).map_err(|error| self.leftover(error))
+        match unlinkat(self.directory, &self.name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(error) => Err(self.leftover(error)),
+        }
     }
 
     fn leftover(&self, error: Errno) -> Problem {

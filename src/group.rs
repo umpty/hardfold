@@ -1,5 +1,6 @@
 //! Finds the files with equal content.
 
+use std::collections::HashSet;
 use std::io;
 use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
@@ -112,16 +113,26 @@ fn copies(mut entries: Vec<Entry>) -> Vec<Copy> {
     let mut copies: Vec<Copy> = Vec::new();
     for entry in entries {
         match copies.last_mut() {
-            Some(last) if last.stamp.is_same_file(&entry.stamp) => {
-                // On a file system that ignores case, one name can be given twice.
-                if (last.paths.len() as u64) < last.links {
-                    last.paths.push(entry.path);
-                }
-            }
+            Some(last) if last.stamp.is_same_file(&entry.stamp) => last.paths.push(entry.path),
             _ => copies.push(entry.into()),
         }
     }
+    copies.iter_mut().for_each(drop_repeated_names);
     copies
+}
+
+/// On a file system that ignores case, one name can be given twice. The file then
+/// seems to have more names than it has links.
+fn drop_repeated_names(copy: &mut Copy) {
+    let links = usize::try_from(copy.links).unwrap_or(usize::MAX).max(1);
+    if copy.paths.len() > links {
+        let mut seen = HashSet::new();
+        copy.paths.retain(|path| {
+            let path = path.to_path_buf();
+            seen.insert(path.to_string_lossy().to_lowercase())
+        });
+        copy.paths.truncate(links);
+    }
 }
 
 /// Sorts by key and drops every item whose key no other item has.
@@ -183,10 +194,12 @@ fn hash(
         progress.add_bytes(count);
         left -= count as u64;
     }
-    if current_stamp(&file).map_err(read_error)? != copy.stamp {
-        return Err(copy.changed());
+    let stamp = current_stamp(&file).map_err(read_error)?;
+    if stamp.is_same_except_links(&copy.stamp) {
+        Ok(hasher.finalize())
+    } else {
+        Err(copy.changed())
     }
-    Ok(hasher.finalize())
 }
 
 pub(crate) fn read(file: &OwnedFd, buffer: &mut [u8]) -> io::Result<usize> {

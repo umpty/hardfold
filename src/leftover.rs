@@ -142,6 +142,8 @@ pub fn check(leftovers: &[Entry], entries: &[Entry], progress: &Progress) -> Che
                 path: path(),
                 replaced: replaced.map(|path| path.to_path_buf()),
             }),
+            // Another run was faster.
+            Err(_) if is_gone(&leftover.path) => {}
             Err(problem) => checked.problems.push(problem),
         }
     }
@@ -157,6 +159,11 @@ pub(crate) fn is_in_use(path: &FilePath) -> io::Result<bool> {
         Err(Errno::WOULDBLOCK) => Ok(true),
         Err(error) => Err(error.into()),
     }
+}
+
+fn is_gone(path: &FilePath) -> bool {
+    path.copy()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 enum Found {
@@ -227,18 +234,35 @@ fn has_content_of(
     if leftover.stamp.is_same_file(&target.stamp) {
         return Ok(true);
     }
-    Ok(leftover.attributes == target.attributes
-        && comparer.is_equal(&leftover, &target, progress, &|| false)? == Some(true))
+    Ok(comparer.is_equal(&leftover, &target, progress, &|| false)? == Some(true))
+}
+
+pub(crate) enum Removed {
+    Yes,
+    /// Another run was faster.
+    Before,
+    /// It was asked to stop.
+    No,
 }
 
 impl Redundant {
-    /// Removes the leftover when its content is still in the target. Returns
-    /// whether it did, which it did not when it was asked to stop.
+    /// Removes the leftover when its content is still in the target.
     pub(crate) fn remove(
         &self,
         progress: &Progress,
         should_stop: &impl Fn() -> bool,
-    ) -> Result<bool, Problem> {
+    ) -> Result<Removed, Problem> {
+        match self.remove_checked(progress, should_stop) {
+            Err(_) if is_gone(&self.path) => Ok(Removed::Before),
+            result => result,
+        }
+    }
+
+    fn remove_checked(
+        &self,
+        progress: &Progress,
+        should_stop: &impl Fn() -> bool,
+    ) -> Result<Removed, Problem> {
         let changed = || Problem::Changed {
             path: self.path.to_path_buf(),
         };
@@ -254,18 +278,18 @@ impl Redundant {
             match Comparer::new().is_equal(&leftover, &target, progress, should_stop)? {
                 Some(true) => {}
                 Some(false) => return Err(changed()),
-                None => return Ok(false),
+                None => return Ok(Removed::No),
             }
         }
-        let is_expected = leftover.is_untouched()
-            && target.is_untouched()
+        let is_expected = leftover.is_untouched_except_links()
+            && target.is_untouched_except_links()
             && leftover.is_named(&leftover.directory, &self.path.name)
             && target.is_named(&target.directory, &self.target.name);
         if !is_expected {
             return Err(changed());
         }
         match unlinkat(&leftover.directory, &self.path.name, AtFlags::empty()) {
-            Ok(()) => Ok(true),
+            Ok(()) => Ok(Removed::Yes),
             Err(error) => Err(Problem::Remove {
                 path: self.path.to_path_buf(),
                 source: error.into(),

@@ -12,7 +12,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
 use crate::group::{Group, Groups, group};
-use crate::leftover::{self, Redundant};
+use crate::leftover::{self, Redundant, Removed};
 use crate::limits::threads_within_open_files;
 use crate::link::{Event, Stopped, link};
 use crate::pattern::Pattern;
@@ -69,7 +69,9 @@ A run that was killed can leave a file whose name starts with .hardfold-. It is
 removed when its content is where it belongs, and reported when it is not.
 
 --dry-run cannot foresee what only the attempt tells: a file system without hard
-links or without a way to exchange two names, and the limit on links to a file.
+links or without a way to exchange two names, the limit on links to a file, a
+directory that another program locks, a single file that is mounted, and a system
+that forbids links to files of another user.
 
 With --json every line is one file:
   action      linked, would_link, removed, would_remove or distinct
@@ -537,6 +539,12 @@ fn link_all(
                     done.freed += freed;
                     report.linked(path, target, freed)
                 }
+                Event::Noted(note) => {
+                    if !selection.quiet {
+                        complain(&note);
+                    }
+                    Ok(())
+                }
                 Event::Failed(problem) => {
                     failed = true;
                     complain(&problem);
@@ -553,13 +561,14 @@ fn link_all(
             break;
         }
         match leftover.remove(status.progress(), &should_stop) {
-            Ok(true) => {
+            Ok(Removed::Yes) => {
                 done.leftovers += 1;
                 done.freed += leftover.freed;
                 let _pause = status.pause();
                 result = report.removed(leftover).map_err(Stopped::Report);
             }
-            Ok(false) => result = Err(Stopped::Asked),
+            Ok(Removed::Before) => {}
+            Ok(Removed::No) => result = Err(Stopped::Asked),
             Err(problem) => {
                 failed = true;
                 let _pause = status.pause();

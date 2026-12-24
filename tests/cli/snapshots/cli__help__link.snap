@@ -35,7 +35,10 @@ A run that was killed can leave a file whose name starts with .hardfold-. It is
 removed when its content is where it belongs, and reported when it is not.
 
 --dry-run cannot foresee what only the attempt tells: a file system without hard
-links or without a way to exchange two names, and the limit on links to a file.
+links or without a way to exchange two names, the limit on links to a file, a
+directory that another program locks, a single file that is mounted, and a
+system
+that forbids links to files of another user.
 
 With --json every line is one file:
   action      linked, would_link, removed, would_remove or distinct

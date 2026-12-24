@@ -187,7 +187,8 @@ impl Copy {
         }
     }
 
-    /// Opens the file and makes sure it is still the one that was scanned.
+    /// Opens the file and makes sure it is still the one that was scanned. Another
+    /// run may have added or removed a link since.
     pub(crate) fn open(&self) -> Result<OwnedFd, Problem> {
         let path = self.paths[0].to_path_buf();
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
@@ -200,7 +201,7 @@ impl Copy {
             }
         };
         match current_stamp(&file) {
-            Ok(stamp) if stamp == self.stamp => Ok(file),
+            Ok(stamp) if stamp.is_same_except_links(&self.stamp) => Ok(file),
             Ok(_) => Err(self.changed()),
             Err(source) => Err(Problem::Read { path, source }),
         }

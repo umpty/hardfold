@@ -297,11 +297,11 @@ fn counts_only_space_that_is_used() {
     let tree = Tree::new(&[]);
     for name in ["a", "b"] {
         let file = File::create(tree.path(name)).unwrap();
-        file.set_len(1 << 30).unwrap();
+        file.set_len(16 << 20).unwrap();
     }
     let run = tree.run(&["find", "--quiet", "--json", "."]);
     let group: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
-    assert_eq!(group["size"], 1 << 30);
+    assert_eq!(group["size"], 16 << 20);
     assert!(group["reclaimable"].as_u64().unwrap() < 1 << 20);
 }
 
@@ -427,4 +427,70 @@ fn works_with_few_open_files() {
             "{message}"
         );
     }
+}
+
+#[test]
+fn leaves_every_name_alone_when_one_is_in_a_closed_directory() {
+    if is_root() {
+        return;
+    }
+    let tree = Tree::new(&[("a", "text"), ("open/x", "text"), ("closed/y", "none")]);
+    fs::remove_file(tree.path("closed/y")).unwrap();
+    fs::hard_link(tree.path("open/x"), tree.path("closed/y")).unwrap();
+    tree.age("a", 1000);
+    fs::set_permissions(tree.path("closed"), Permissions::from_mode(0o500)).unwrap();
+    let run = tree.run(&["link", "--yes", "--quiet", "."]);
+    fs::set_permissions(tree.path("closed"), Permissions::from_mode(0o700)).unwrap();
+    assert_eq!((run.stdout.as_str(), run.code), ("", Some(1)));
+    assert_eq!(tree.inode("open/x"), tree.inode("closed/y"));
+}
+
+#[test]
+fn waits_once_for_a_locked_directory() {
+    use rustix::fs::{FlockOperation, flock};
+    let tree = Tree::new(&[]);
+    for number in 0..20 {
+        tree.write(format!("locked/{number}"), b"text");
+        tree.write(format!("open/{number}"), b"text");
+    }
+    let directory = File::open(tree.path("locked")).unwrap();
+    flock(&directory, FlockOperation::LockExclusive).unwrap();
+    let start = std::time::Instant::now();
+    let run = tree.run(&["link", "--yes", "--quiet", "."]);
+    assert!(start.elapsed().as_secs() < 10);
+    assert_eq!(
+        run.stderr,
+        "hardfold: cannot link in ./locked: another program has locked it, so the rest of it was \
+         left alone\n"
+    );
+    assert_eq!(run.code, Some(1));
+    assert_eq!(tree.inode("open/0"), tree.inode("open/19"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn leaves_files_alone_that_may_not_be_removed() {
+    let tree = pair();
+    let rule = "everyone deny delete";
+    assert!(prepare(&tree, "chmod", &["+a", rule, "old", "new"]));
+    let runs = ["--dry-run", "--yes"].map(|option| tree.run(&["link", option, "."]));
+    assert!(prepare(&tree, "chmod", &["-N", "old", "new"]));
+    assert_eq!(runs[0], runs[1]);
+    assert_eq!((runs[0].stdout.as_str(), runs[0].code), ("", Some(1)));
+    assert_eq!(names(&tree), ["new", "old", "other"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn counts_a_name_once_that_is_given_in_other_case() {
+    let tree = Tree::new(&[("File", "text"), ("other", "text")]);
+    if !tree.path("FILE").exists() {
+        return;
+    }
+    fs::hard_link(tree.path("File"), tree.path("Second File")).unwrap();
+    tree.age("other", 1000);
+    let run = tree.run(&["link", "--yes", "FILE", "Second File", "File", "other"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(tree.inode("Second File"), tree.inode("other"));
+    assert_eq!(tree.inode("File"), tree.inode("other"));
 }

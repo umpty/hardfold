@@ -24,9 +24,9 @@ fn replace_while(
     let copies = ["keep", "duplicate"].map(|name| copy(&directory.path().join(name)));
     let mut keep = Opened::new(&copies[0]).unwrap();
     let mut duplicate = Opened::new(&copies[1]).unwrap();
-    let names = Names::new();
+    let run = Run::new();
     let path = &copies[1].paths[0];
-    let result = replace(&mut keep, &mut duplicate, path, &names, |now| {
+    let result = replace(&mut keep, &mut duplicate, path, &run, |now| {
         if now == moment {
             interfere(directory.path());
         }
@@ -208,8 +208,9 @@ fn keeps_the_newest_of_two_saves_during_the_exchange() {
     let keep = Opened::new(&copies[0]).unwrap();
     let path = &copies[1].paths[0];
     let parent = path.open_directory().unwrap();
-    let spare = Spare::new(&keep, &parent, path, "spare".to_owned()).unwrap();
-    exchange(&parent, path, &spare).unwrap();
+    let spare = Spare::of_kept(&keep, &parent, path, "spare".to_owned());
+    let spare = spare.unwrap().unwrap();
+    exchange(&parent, &spare.name, &path.name).unwrap();
     save_by_rename(&duplicate);
     put_back(&parent, &keep, path, spare).unwrap();
     assert_eq!(
@@ -267,7 +268,7 @@ fn gives_nobody_rights_that_were_added_during_the_exchange() {
     let (directory, result) = replace_while(Moment::AfterExchange, |directory| {
         fs::set_permissions(directory.join("keep"), fs::Permissions::from_mode(0o666)).unwrap();
     });
-    assert!(matches!(result, Err(Problem::KeptChanged { .. })));
+    assert!(matches!(result, Err(Problem::Changed { .. })));
     let mode = |name: &str| copy(&directory.path().join(name)).stamp.mode & 0o777;
     assert_ne!(mode("duplicate"), 0o666);
 }
@@ -381,10 +382,8 @@ fn starts_a_new_file_when_the_kept_one_is_full() {
     link(&[class], NonZeroUsize::MIN, &progress, &|| false, |event| {
         match event {
             Event::Linked { .. } => linked += 1,
-            Event::Failed(Problem::Link { path, source }) => {
-                assert!(path.ends_with("second"));
-                assert_eq!(source.raw_os_error(), Some(Errno::MLINK.raw_os_error()));
-            }
+            Event::Noted(Note::Full { path, .. }) => assert!(path.ends_with("second")),
+            Event::Noted(note) => panic!("{note}"),
             Event::Failed(problem) => panic!("{problem}"),
         }
         Ok(())
@@ -396,4 +395,36 @@ fn starts_a_new_file_when_the_kept_one_is_full() {
             .stamp
             .is_same_file(&copy(&path("third")).stamp)
     );
+}
+
+#[test]
+fn goes_on_with_the_others_when_one_duplicate_changes() {
+    let directory = TempDir::new().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    for name in ["keep", "second"] {
+        fs::write(path(name), OLD).unwrap();
+    }
+    fs::hard_link(path("second"), path("third")).unwrap();
+    let [keep, mut second, third] = ["keep", "second", "third"].map(|name| copy(&path(name)));
+    second.paths.extend(third.paths);
+    let progress = Progress::default();
+    let (events, received) = mpsc::sync_channel(QUEUE);
+    let worker = Worker {
+        comparer: Comparer::new(),
+        progress: &progress,
+        should_stop: &|| false,
+        events,
+        run: &Run::new(),
+    };
+    let mut kept = Opened::new(&keep).unwrap();
+    let duplicate = Opened::new(&second).unwrap();
+    save_by_rename(&path("second"));
+    assert!(worker.link_copy(&mut kept, duplicate));
+    assert!(kept.is_untouched());
+    let events: Vec<_> = received.try_iter().collect();
+    assert!(matches!(events[0], Event::Failed(Problem::Changed { .. })));
+    assert!(matches!(events[1], Event::Linked { .. }));
+    assert_eq!(events.len(), 2);
+    let expected = files(&[("keep", OLD), ("second", NEW), ("third", OLD)]);
+    assert_eq!(contents(&directory), expected);
 }

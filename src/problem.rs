@@ -18,8 +18,10 @@ pub enum Problem {
         /// The file it was made for, when that is still there.
         replaced: Option<PathBuf>,
     },
-    #[error("cannot link {}: its file system cannot exchange two names in one step", escape(.path))]
-    NoExchange { path: PathBuf },
+    #[error("cannot link in {}: its file system cannot exchange two names in one step, so every file in it was left alone", escape(.directory))]
+    NoExchange { directory: PathBuf },
+    #[error("cannot link in {}: another program has locked it, so the rest of it was left alone", escape(.directory))]
+    Locked { directory: PathBuf },
     #[error("{} changed while {} was being linked to it, and both were left alone. A change that was meant for the second is in the first", escape(.keep), escape(.path))]
     KeptChanged { path: PathBuf, keep: PathBuf },
     #[error("{} changed during the run and was left alone", escape(.path))]
@@ -49,6 +51,8 @@ pub enum Note {
     InUse(PathBuf),
     #[error("skipped {}: left behind by a run that was killed. hardfold link cleans it up", escape(.0))]
     Leftover(PathBuf),
+    #[error("{} was not linked to {}: one of them has as many names as the file system allows", escape(.path), escape(.keep))]
+    Full { path: PathBuf, keep: PathBuf },
 }
 
 /// Writes a path so that no name can break a line or control a terminal.
