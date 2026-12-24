@@ -1,0 +1,30 @@
+---
+source: tests/cli/help.rs
+expression: "String::from_utf8(output.stdout).unwrap()"
+---
+Finds duplicate files in directory trees and safely replaces them by hard links
+
+Usage: hardfold <COMMAND>
+
+Commands:
+  find         List groups of files with equal content
+  link         Replace duplicates by hard links to one of them
+  completions  Print the completion script for a shell
+  man          Print the manual page of the program or of one command
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Examples:
+  hardfold find ~/Pictures
+  hardfold link --dry-run ~/Pictures
+
+Exit codes:
+  0    success, with or without duplicates
+  1    something could not be read, linked, removed or written, or linking was
+       declined
+  2    wrong usage
+  130  stopped by Ctrl-C
+  143  stopped by a termination signal

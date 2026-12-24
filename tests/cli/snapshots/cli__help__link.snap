@@ -1,0 +1,55 @@
+---
+source: tests/cli/help.rs
+expression: "String::from_utf8(output.stdout).unwrap()"
+---
+Replace duplicates by hard links to one of them
+
+Usage: hardfold link [OPTIONS] <PATH>...
+
+Arguments:
+  <PATH>...  Directories and files to examine
+
+Options:
+      --min-size <SIZE>   Leave out files smaller than this, such as 4096, 64K
+                          or 1M. Empty files are always left out [default: 1]
+      --exclude <NAME>    Leave out files and directories with this name. * and
+                          ? are wildcards
+      --threads <NUMBER>  Files to read at the same time, by default one per
+                          processor and at most 8. 1 is best for a disk with
+                          moving parts
+      --json              Write one JSON object per line
+  -q, --quiet             Write only errors to stderr
+      --dry-run           Show what would be linked and change nothing
+  -y, --yes               Link without asking
+      --same-time         Link only files with the same modification time
+  -h, --help              Print help
+
+Files are linked when their content, owner, permissions, flags, access control
+list and extended attributes are equal. The kept file is one with another name
+outside the paths, otherwise the oldest, and all names then have its
+modification time. A change to a linked file shows under each of its names.
+Any other file with a name outside the paths is left alone, because linking it
+would free nothing and part it from that name.
+
+A run that was killed can leave a file whose name starts with .hardfold-. It is
+removed when its content is where it belongs, and reported when it is not.
+
+--dry-run cannot foresee what only the attempt tells: a file system without hard
+links or without a way to exchange two names, the limit on links to a file, a
+directory that another program locks, a single file that is mounted, and a
+system
+that forbids links to files of another user.
+
+With --json every line is one file:
+  action      linked, would_link, removed, would_remove or distinct
+  path        the file. path_hex is added when it is not UTF-8
+  target      the file it is linked to or compared with, or that has the content
+              of a removed one. target_hex likewise
+  freed       bytes freed at most, for every action but distinct
+  difference  why the file was left alone, for distinct: file system, owner,
+              permissions, flags, access control list, extended attributes,
+              modification time or names elsewhere
+
+Examples:
+  hardfold link --dry-run ~/Pictures
+  hardfold link --yes --quiet /srv/backup

@@ -1,15 +1,34 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
-pub fn greet(name: &str) -> String {
-    format!("hello, {name}")
-}
+//! Finds files with equal content and replaces the extra copies by hard links.
+//!
+//! [`scan::scan`] lists the files of a tree, [`group::group`] finds the equal
+//! ones, [`plan::plan`] decides which of them may share a link, and
+//! [`link::link`] replaces them. [`leftover`] cleans up after a run that was
+//! killed. Only [`cli`] prints. The other modules return results, problems and
+//! notes.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod cli;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("hardfold supports Linux and macOS");
 
-    #[test]
-    fn greets() {
-        assert_eq!(greet("world"), "hello, world");
-    }
-}
+mod acl;
+mod attributes;
+mod file;
+pub mod group;
+pub mod leftover;
+mod limits;
+pub mod link;
+mod opened;
+mod parallel;
+pub mod pattern;
+pub mod plan;
+pub mod problem;
+pub mod progress;
+mod report;
+pub mod scan;
+pub mod size;
+mod status;
+
+pub use attributes::Difference;
+pub use file::{Copy, FilePath, Stamp};
