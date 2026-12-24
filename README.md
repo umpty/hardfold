@@ -54,6 +54,7 @@ hardfold link --yes --quiet /srv/backup
   left alone Pictures/backup/hill.jpg with other permissions than Pictures/2019/hill.jpg
   ```
 
+- A file that has a name outside the paths you give is never cut loose from it.
 - Symbolic links are not followed, other file systems are not entered, and empty files are left out.
 
 ### What to know about hard links
@@ -61,7 +62,9 @@ hardfold link --yes --quiet /srv/backup
 - Linked files are one file with several names. A program that changes the file in place changes it under each name. Most editors write a new file instead, which ends the link.
 - They share one modification time, that of the oldest copy. `--same-time` links only files that agree on it.
 - A program that has a file open for writing while it is replaced goes on writing to the replaced one. Do not link files that are in use, such as databases and logs.
-- After `kill -9` or a power failure, files named `.hardfold-` and two numbers can remain. The next `hardfold link` removes each one whose content it finds under another name, and tells you about any other.
+- A file that is saved in the very instant it is replaced can show its old content for a few milliseconds, before the new one is put back.
+- It needs a file system that has hard links and can exchange two names in one step: APFS, ext4, XFS, Btrfs, F2FS and tmpfs do. On any other it says so and changes nothing.
+- After `kill -9` or a power failure, a file whose name starts with `.hardfold-` can remain. The next `hardfold link` removes it when its content is where it belongs, and otherwise tells you which file it belongs to.
 
 ### Speed
 

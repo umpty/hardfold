@@ -1,7 +1,11 @@
 //! Decides which files may share one hard link.
 
+use std::collections::HashMap;
 use std::io;
 use std::num::NonZeroUsize;
+
+use rustix::fs::{Access, AtFlags, CWD, accessat};
+use rustix::io::Errno;
 
 use crate::attributes::{Attributes, Difference};
 use crate::file::{Copy, FilePath};
@@ -64,6 +68,7 @@ pub fn plan(groups: &[Group], times: Times, threads: NonZeroUsize) -> Plan {
 fn split(group: &Group, times: Times) -> Plan {
     let mut plan = Plan::default();
     let mut classes: Vec<(Attributes, Class)> = Vec::new();
+    let mut known: HashMap<_, usize> = HashMap::new();
     for copy in &group.copies {
         let attributes = match attributes(copy) {
             Ok(attributes) => attributes,
@@ -72,23 +77,33 @@ fn split(group: &Group, times: Times) -> Plan {
                 continue;
             }
         };
-        let mut first_difference = None;
-        let class = classes.iter_mut().find(|(existing, class)| {
-            let difference = difference(&class.keep, existing, copy, &attributes, times);
-            first_difference = first_difference.or(difference);
-            difference.is_none()
-        });
-        if let Some((_, class)) = class {
-            class.duplicates.push(copy.clone());
+        let modified = (times == Times::MustMatch).then_some(copy.stamp.modified);
+        let key = (copy.stamp.device, modified, attributes.clone());
+        if let Some(index) = known.get(&key) {
+            let class: &mut Class = &mut classes[*index].1;
+            if copy.has_names_elsewhere() {
+                plan.distinct.push(Distinct {
+                    path: copy.paths[0].clone(),
+                    other: class.keep.paths[0].clone(),
+                    difference: Difference::NamesElsewhere,
+                });
+            } else {
+                class
+                    .duplicates
+                    .extend(replaceable(copy, &mut plan.problems));
+            }
             continue;
         }
-        if let (Some(difference), Some((_, first))) = (first_difference, classes.first()) {
+        if let Some((existing, first)) = classes.first()
+            && let Some(difference) = difference(&first.keep, existing, copy, &attributes, times)
+        {
             plan.distinct.push(Distinct {
                 path: copy.paths[0].clone(),
                 other: first.keep.paths[0].clone(),
                 difference,
             });
         }
+        known.insert(key, classes.len());
         let class = Class {
             keep: copy.clone(),
             duplicates: Vec::new(),
@@ -100,12 +115,40 @@ fn split(group: &Group, times: Times) -> Plan {
     plan
 }
 
+/// Leaves out the names in directories where nothing can be replaced.
+fn replaceable(copy: &Copy, problems: &mut Vec<Problem>) -> Option<Copy> {
+    let mut copy = copy.clone();
+    copy.paths.retain(|path| {
+        let needed = Access::WRITE_OK | Access::EXEC_OK;
+        let directory = path.directory_or_current();
+        match accessat(CWD, directory, needed, AtFlags::EACCESS) {
+            Err(error @ (Errno::ACCESS | Errno::PERM | Errno::ROFS)) => {
+                problems.push(Problem::Link {
+                    path: path.to_path_buf(),
+                    source: error.into(),
+                });
+                false
+            }
+            _ => true,
+        }
+    });
+    (!copy.paths.is_empty()).then_some(copy)
+}
+
 fn attributes(copy: &Copy) -> Result<Attributes, Problem> {
     let file = copy.open()?;
-    Attributes::read(&file).map_err(|source: io::Error| Problem::Read {
-        path: copy.paths[0].to_path_buf(),
+    let path = || copy.paths[0].to_path_buf();
+    let attributes = Attributes::read(&file).map_err(|source: io::Error| Problem::Read {
+        path: path(),
         source,
-    })
+    })?;
+    if attributes.is_protected() {
+        return Err(Problem::Link {
+            path: path(),
+            source: Errno::PERM.into(),
+        });
+    }
+    Ok(attributes)
 }
 
 fn difference(

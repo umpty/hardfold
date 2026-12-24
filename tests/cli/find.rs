@@ -271,6 +271,7 @@ fn explains_wrong_usage() {
         (&["find", ".", "--min-size=big"], "whole number of bytes"),
         (&["find", "-"], "./-"),
         (&["find", ""], "cannot be empty"),
+        (&["find", ".", "--exclude=.git/"], "without a /"),
         (&["find", ".", "--qui"], "--quiet"),
     ] {
         let run = tree.run(arguments);

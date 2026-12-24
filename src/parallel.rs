@@ -1,9 +1,9 @@
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
+use std::thread::{self, Builder};
 
-/// Applies `work` to every item on up to `threads` threads and returns the
-/// results in the order of the items.
+/// Applies `work` to every item on up to `threads` threads, this one included,
+/// and returns the results in the order of the items.
 ///
 /// Each thread makes one `state` and reuses it, for example as a buffer.
 pub(crate) fn map<T: Sync, S, R: Send>(
@@ -25,10 +25,11 @@ pub(crate) fn map<T: Sync, S, R: Send>(
         }
     };
     let mut results = thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads.get().min(items.len()))
-            .map(|_| scope.spawn(run))
+        // Where the system allows no more threads, fewer do the work.
+        let workers: Vec<_> = (1..threads.get().min(items.len()))
+            .map_while(|_| Builder::new().spawn_scoped(scope, run).ok())
             .collect();
-        let mut results = Vec::with_capacity(items.len());
+        let mut results = run();
         for worker in workers {
             match worker.join() {
                 Ok(part) => results.extend(part),

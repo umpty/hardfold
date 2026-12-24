@@ -5,7 +5,7 @@ use std::path::Path;
 use tempfile::TempDir;
 
 use super::*;
-use crate::file::Copy;
+use crate::file::{Copy, FilePath};
 use crate::scan::{Filter, scan};
 
 const OLD: &str = "equal content";
@@ -24,7 +24,9 @@ fn replace_while(
     let copies = ["keep", "duplicate"].map(|name| copy(&directory.path().join(name)));
     let mut keep = Opened::new(&copies[0]).unwrap();
     let mut duplicate = Opened::new(&copies[1]).unwrap();
-    let result = replace(&mut keep, &mut duplicate, &copies[1].paths[0], |now| {
+    let names = Names::new();
+    let path = &copies[1].paths[0];
+    let result = replace(&mut keep, &mut duplicate, path, &names, |now| {
         if now == moment {
             interfere(directory.path());
         }
@@ -49,6 +51,7 @@ fn copy(path: &Path) -> Copy {
         paths: vec![entry.path.clone()],
         stamp: entry.stamp,
         links: entry.links,
+        space: entry.space,
     }
 }
 
@@ -137,7 +140,13 @@ fn keeps_the_old_content_when_the_kept_file_changes() {
             let (directory, result) =
                 replace_while(moment, |directory| change(&directory.join("keep")));
             let Ok(Replaced::Yes) = result else {
-                assert!(matches!(result, Err(Problem::Changed { .. })), "{moment:?}");
+                assert!(
+                    matches!(
+                        result,
+                        Err(Problem::Changed { .. } | Problem::KeptChanged { .. })
+                    ),
+                    "{moment:?}"
+                );
                 assert_eq!(
                     contents(&directory),
                     files(&[("duplicate", OLD), ("keep", NEW)]),
@@ -199,7 +208,7 @@ fn keeps_the_newest_of_two_saves_during_the_exchange() {
     let keep = Opened::new(&copies[0]).unwrap();
     let path = &copies[1].paths[0];
     let parent = path.open_directory().unwrap();
-    let spare = Spare::new(&keep, &parent, path).unwrap();
+    let spare = Spare::new(&keep, &parent, path, "spare".to_owned()).unwrap();
     exchange(&parent, path, &spare).unwrap();
     save_by_rename(&duplicate);
     put_back(&parent, &keep, path, spare).unwrap();
@@ -227,51 +236,68 @@ fn does_not_link_a_file_whose_permissions_change() {
         let (_directory, result) = replace_while(moment, |directory| {
             fs::set_permissions(directory.join("keep"), fs::Permissions::from_mode(0o600)).unwrap();
         });
-        assert!(matches!(result, Err(Problem::Changed { .. })), "{moment:?}");
-    }
-}
-
-#[test]
-fn renames_over_the_duplicate_where_names_cannot_be_exchanged() {
-    for is_changed in [false, true] {
-        let directory = TempDir::new().unwrap();
-        for name in ["keep", "duplicate"] {
-            fs::write(directory.path().join(name), OLD).unwrap();
-        }
-        let copies = ["keep", "duplicate"].map(|name| copy(&directory.path().join(name)));
-        let mut keep = Opened::new(&copies[0]).unwrap();
-        let mut duplicate = Opened::new(&copies[1]).unwrap();
-        let path = &copies[1].paths[0];
-        let parent = path.open_directory().unwrap();
-        let spare = Spare::new(&keep, &parent, path).unwrap();
-        if is_changed {
-            save_by_rename(&directory.path().join("duplicate"));
-        }
-        let result = overwrite(&mut keep, &mut duplicate, path, spare);
-        let content = if is_changed { NEW } else { OLD };
-        assert_eq!(result.is_ok(), !is_changed);
-        assert_eq!(
-            contents(&directory),
-            files(&[("duplicate", content), ("keep", OLD)])
+        assert!(
+            matches!(
+                result,
+                Err(Problem::Changed { .. } | Problem::KeptChanged { .. })
+            ),
+            "{moment:?}"
         );
     }
 }
 
 #[test]
-fn avoids_a_temporary_name_that_is_taken() {
-    let taken = format!(".hardfold-{}-0", std::process::id());
-    let (directory, result) = replace_while(Moment::BeforeLink, |directory| {
-        fs::write(directory.join(&taken), "someone else's").unwrap();
+fn names_both_files_when_the_kept_one_changes_after_the_exchange() {
+    // At that moment both names are the same file.
+    for name in ["duplicate", "keep"] {
+        let (directory, result) = replace_while(Moment::AfterExchange, |directory| {
+            fs::write(directory.join(name), NEW).unwrap();
+        });
+        assert!(matches!(result, Err(Problem::KeptChanged { .. })));
+        assert_eq!(
+            contents(&directory),
+            files(&[("duplicate", OLD), ("keep", NEW)])
+        );
+    }
+}
+
+#[test]
+fn gives_nobody_rights_that_were_added_during_the_exchange() {
+    use std::os::unix::fs::PermissionsExt;
+    let (directory, result) = replace_while(Moment::AfterExchange, |directory| {
+        fs::set_permissions(directory.join("keep"), fs::Permissions::from_mode(0o666)).unwrap();
     });
-    assert_eq!(result.unwrap(), Replaced::Yes);
+    assert!(matches!(result, Err(Problem::KeptChanged { .. })));
+    let mode = |name: &str| copy(&directory.path().join(name)).stamp.mode & 0o777;
+    assert_ne!(mode("duplicate"), 0o666);
+}
+
+#[test]
+fn fails_when_the_temporary_link_is_removed() {
+    let (directory, result) = replace_while(Moment::BeforeExchange, |directory| {
+        for entry in fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            if crate::leftover::is_temporary(&entry.file_name()) {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    });
+    assert!(result.is_err());
     assert_eq!(
         contents(&directory),
-        files(&[
-            (&taken, "someone else's"),
-            ("duplicate", OLD),
-            ("keep", OLD)
-        ])
+        files(&[("duplicate", OLD), ("keep", OLD)])
     );
+}
+
+#[test]
+fn shows_that_it_works_in_a_directory() {
+    let name = Path::new("keep").file_name().unwrap();
+    let (directory, _) = replace_while(Moment::BeforeExchange, |directory| {
+        let path = FilePath::new(directory.into(), name.into());
+        assert!(crate::leftover::is_in_use(&path).unwrap());
+    });
+    let path = FilePath::new(directory.path().into(), name.into());
+    assert!(!crate::leftover::is_in_use(&path).unwrap());
 }
 
 #[test]
@@ -280,6 +306,8 @@ fn reports_once_that_the_kept_file_changed() {
     let path = |name: &str| directory.path().join(name);
     for name in ["keep", "second", "third"] {
         fs::write(path(name), OLD).unwrap();
+        let file = File::open(path(name)).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
     }
     let [keep, second, third] = ["keep", "second", "third"].map(|name| copy(&path(name)));
     let class = Class {
@@ -351,8 +379,14 @@ fn starts_a_new_file_when_the_kept_one_is_full() {
     let mut linked = 0;
     let progress = Progress::default();
     link(&[class], NonZeroUsize::MIN, &progress, &|| false, |event| {
-        assert!(matches!(event, Event::Linked { .. }), "{event:?}");
-        linked += 1;
+        match event {
+            Event::Linked { .. } => linked += 1,
+            Event::Failed(Problem::Link { path, source }) => {
+                assert!(path.ends_with("second"));
+                assert_eq!(source.raw_os_error(), Some(Errno::MLINK.raw_os_error()));
+            }
+            Event::Failed(problem) => panic!("{problem}"),
+        }
         Ok(())
     })
     .unwrap();

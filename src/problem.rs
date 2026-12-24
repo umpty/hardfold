@@ -1,7 +1,7 @@
 //! What can go wrong with one file, and what the user should know about.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Why one file or directory could not be examined or linked.
 #[derive(Debug, thiserror::Error)]
@@ -12,12 +12,30 @@ pub enum Problem {
     Link { path: PathBuf, source: io::Error },
     #[error("cannot remove {}: {source}", escape(.path))]
     Remove { path: PathBuf, source: io::Error },
-    #[error("{} was left behind by a run that was killed, and no other file is known to have its content. Look at it before removing it", escape(.path))]
-    Unique { path: PathBuf },
+    #[error("{} was left behind by a run that was killed, and {}", escape(.path), belongs(.replaced.as_deref()))]
+    Unique {
+        path: PathBuf,
+        /// The file it was made for, when that is still there.
+        replaced: Option<PathBuf>,
+    },
+    #[error("cannot link {}: its file system cannot exchange two names in one step", escape(.path))]
+    NoExchange { path: PathBuf },
+    #[error("{} changed while {} was being linked to it, and both were left alone. A change that was meant for the second is in the first", escape(.keep), escape(.path))]
+    KeptChanged { path: PathBuf, keep: PathBuf },
     #[error("{} changed during the run and was left alone", escape(.path))]
     Changed { path: PathBuf },
     #[error("{} holds a file that was replaced and changed at that moment, or a temporary link. Look at it before removing it: {source}", escape(.path))]
     Leftover { path: PathBuf, source: io::Error },
+}
+
+fn belongs(replaced: Option<&Path>) -> String {
+    match replaced {
+        Some(path) => format!(
+            "may hold a newer version of {}. Compare the two and keep the right one",
+            escape(path)
+        ),
+        None => "the file it was made for is gone. Look at it before removing it".to_owned(),
+    }
 }
 
 /// Something that was skipped on purpose.
@@ -29,7 +47,7 @@ pub enum Note {
     NotOnDisk(PathBuf),
     #[error("skipped {}: a temporary link of a run that is not finished", escape(.0))]
     InUse(PathBuf),
-    #[error("skipped {}: left behind by a run that was killed. hardfold link removes it", escape(.0))]
+    #[error("skipped {}: left behind by a run that was killed. hardfold link cleans it up", escape(.0))]
     Leftover(PathBuf),
 }
 
@@ -38,7 +56,7 @@ pub enum Note {
 /// Control characters, characters that reorder text and bytes that are not
 /// UTF-8 are written as escapes, and a backslash is doubled so that the result
 /// is unambiguous.
-pub fn escape(path: impl AsRef<std::path::Path>) -> String {
+pub fn escape(path: impl AsRef<Path>) -> String {
     use std::fmt::Write;
     use std::os::unix::ffi::OsStrExt;
 

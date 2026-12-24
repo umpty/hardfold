@@ -249,8 +249,67 @@ fn reports_a_directory_it_cannot_write_to_and_goes_on() {
 }
 
 #[test]
+fn leaves_a_file_with_a_name_elsewhere_alone() {
+    let tree = Tree::new(&[("in/x", "text"), ("in/y", "text")]);
+    for name in ["x", "y"] {
+        fs::hard_link(tree.path("in").join(name), tree.path(format!("out-{name}"))).unwrap();
+    }
+    tree.age("in/x", 1000);
+    let run = tree.run(&["link", "--yes", "in"]);
+    assert_eq!(
+        run.stdout,
+        "left alone in/y with a name outside the paths and the content of in/x\n"
+    );
+    assert_eq!(tree.inode("in/y"), tree.inode("out-y"));
+    let json = tree.run(&["link", "--dry-run", "--json", "in"]);
+    assert!(json.stdout.contains(r#""difference":"names elsewhere""#));
+}
+
+#[test]
+fn dry_run_knows_a_directory_it_cannot_write_to() {
+    if is_root() {
+        return;
+    }
+    let tree = Tree::new(&[("a", "text"), ("closed/c", "text")]);
+    tree.age("a", 30);
+    fs::set_permissions(tree.path("closed"), Permissions::from_mode(0o500)).unwrap();
+    let runs = ["--dry-run", "--yes"].map(|option| tree.run(&["link", option, "."]));
+    fs::set_permissions(tree.path("closed"), Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(runs[0], runs[1]);
+    assert_eq!(runs[0].stdout, "");
+    assert_eq!(runs[0].code, Some(1));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn leaves_immutable_files_alone() {
+    let tree = pair();
+    assert!(prepare(&tree, "chflags", &["uchg", "old", "new"]));
+    let runs = ["--dry-run", "--yes"].map(|option| tree.run(&["link", option, "."]));
+    assert!(prepare(&tree, "chflags", &["nouchg", "old", "new"]));
+    assert_eq!(runs[0], runs[1]);
+    assert_eq!(runs[0].stdout, "");
+    assert_eq!(runs[0].code, Some(1));
+}
+
+#[test]
+fn counts_only_space_that_is_used() {
+    let tree = Tree::new(&[]);
+    for name in ["a", "b"] {
+        let file = File::create(tree.path(name)).unwrap();
+        file.set_len(1 << 30).unwrap();
+    }
+    let run = tree.run(&["find", "--quiet", "--json", "."]);
+    let group: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(group["size"], 1 << 30);
+    assert!(group["reclaimable"].as_u64().unwrap() < 1 << 20);
+}
+
+#[test]
 fn stops_when_the_output_is_closed() {
     let tree = pair();
+    tree.write("private", b"text");
+    fs::set_permissions(tree.path("private"), Permissions::from_mode(0o600)).unwrap();
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let output = tree

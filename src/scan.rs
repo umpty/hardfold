@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::file::{FilePath, Stamp};
-use crate::leftover::{Maker, maker};
+use crate::leftover::is_temporary;
 use crate::parallel;
 use crate::pattern::Pattern;
 use crate::problem::{Note, Problem};
@@ -32,13 +32,15 @@ pub struct Entry {
     pub path: FilePath,
     pub stamp: Stamp,
     pub links: u64,
+    /// The space it takes on the disk, and no more than its size.
+    pub space: u64,
 }
 
 /// What a scan found, in no particular order.
 #[derive(Debug, Default)]
 pub struct Scan {
     pub entries: Vec<Entry>,
-    /// Temporary links of runs that were killed, by path.
+    /// Temporary links, by path.
     pub leftovers: Vec<Entry>,
     pub problems: Vec<Problem>,
     pub notes: Vec<Note>,
@@ -113,11 +115,11 @@ pub fn scan(
     }
 
     let mut named = HashSet::new();
-    for (parent, entry) in files {
-        let is_new = !visited.contains(&parent) && named.insert((parent, entry.path.name.clone()));
-        if is_new && entry.stamp.size >= filter.min_size {
+    for (parent, path, metadata) in files {
+        let is_new = !visited.contains(&parent) && named.insert((parent, path.name.clone()));
+        if is_new && metadata.size() >= filter.min_size {
             progress.add_files(1);
-            scan.add(entry);
+            scan.add(path, &metadata);
         }
     }
     scan.leave_out_links_of_leftovers();
@@ -125,15 +127,17 @@ pub fn scan(
 }
 
 impl Scan {
-    fn add(&mut self, entry: Entry) {
-        match maker(&entry.path.name) {
-            None => self.entries.push(entry),
-            Some(Maker::Gone) => self.leftovers.push(entry),
-            Some(Maker::Running) => self.notes.push(Note::InUse(entry.path.to_path_buf())),
+    fn add(&mut self, path: FilePath, metadata: &Metadata) {
+        if is_only_in_cloud(metadata) {
+            self.notes.push(Note::NotOnDisk(path.to_path_buf()));
+        } else if is_temporary(&path.name) {
+            self.leftovers.push(entry(path, metadata));
+        } else {
+            self.entries.push(entry(path, metadata));
         }
     }
 
-    /// A leftover is about to go, so it is not a name that a file has elsewhere.
+    /// A temporary link does not stay, so it is not a name that a file has elsewhere.
     fn leave_out_links_of_leftovers(&mut self) {
         self.leftovers.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let mut counts: HashMap<_, u64> = HashMap::new();
@@ -148,7 +152,7 @@ impl Scan {
     }
 }
 
-fn named_file(path: &Path) -> io::Result<(DirectoryId, Entry)> {
+fn named_file(path: &Path) -> io::Result<(DirectoryId, FilePath, Metadata)> {
     let metadata = fs::symlink_metadata(path)?;
     let (true, Some(name)) = (metadata.is_file(), path.file_name()) else {
         return Err(io::Error::new(
@@ -159,7 +163,7 @@ fn named_file(path: &Path) -> io::Result<(DirectoryId, Entry)> {
     let path = FilePath::new(path.parent().unwrap_or(Path::new("")).into(), name.into());
     let parent = rustix::fs::fstat(path.open_directory()?)?;
     let parent = Stamp::from(&parent);
-    Ok(((parent.device, parent.inode), entry(path, &metadata)))
+    Ok((parent.id(), path, metadata))
 }
 
 pub(crate) fn entry(path: FilePath, metadata: &Metadata) -> Entry {
@@ -167,6 +171,7 @@ pub(crate) fn entry(path: FilePath, metadata: &Metadata) -> Entry {
         path,
         stamp: Stamp::from(metadata),
         links: metadata.nlink(),
+        space: metadata.size().min(metadata.blocks().saturating_mul(512)),
     }
 }
 
@@ -217,7 +222,7 @@ fn add_child(
     let on_other_file_system = metadata.dev() != directory.id.0;
     if metadata.is_dir() {
         let path = directory.path.join(name);
-        if on_other_file_system {
+        if on_other_file_system || is_mount(&path) {
             listing.scan.notes.push(Note::OtherFileSystem(path));
         } else {
             listing.directories.push(Directory {
@@ -232,13 +237,25 @@ fn add_child(
                 .scan
                 .notes
                 .push(Note::OtherFileSystem(path.to_path_buf()));
-        } else if is_only_in_cloud(&metadata) {
-            listing.scan.notes.push(Note::NotOnDisk(path.to_path_buf()));
         } else {
-            listing.scan.add(entry(path, &metadata));
+            listing.scan.add(path, &metadata);
         }
     }
     Ok(())
+}
+
+/// Tells a directory that is mounted from the same file system, which a hard link
+/// cannot leave either.
+#[cfg(target_os = "linux")]
+fn is_mount(path: &Path) -> bool {
+    use rustix::fs::{AtFlags, CWD, StatxAttributes, StatxFlags, statx};
+    statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::empty())
+        .is_ok_and(|stat| stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_mount(_: &Path) -> bool {
+    false
 }
 
 fn is_excluded(name: &OsStr, filter: &Filter) -> bool {

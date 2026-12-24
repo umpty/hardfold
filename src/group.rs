@@ -112,7 +112,12 @@ fn copies(mut entries: Vec<Entry>) -> Vec<Copy> {
     let mut copies: Vec<Copy> = Vec::new();
     for entry in entries {
         match copies.last_mut() {
-            Some(last) if last.stamp.is_same_file(&entry.stamp) => last.paths.push(entry.path),
+            Some(last) if last.stamp.is_same_file(&entry.stamp) => {
+                // On a file system that ignores case, one name can be given twice.
+                if (last.paths.len() as u64) < last.links {
+                    last.paths.push(entry.path);
+                }
+            }
             _ => copies.push(entry.into()),
         }
     }

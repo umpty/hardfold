@@ -1,56 +1,89 @@
-//! Finds and removes the temporary links that a killed run left behind.
+//! Temporary links, and what remains of them after a run that was killed.
 //!
 //! While a run replaces a file, a second name stands next to it. When the run is
-//! killed at that moment, the name remains, and holds either the kept file or the
-//! replaced one. Its content is then also in a file next to it, unless somebody
-//! wrote to one of the two just then. So a leftover is removed only after its
-//! content was found under another name.
+//! killed at that moment the name remains, and holds one of three files: the kept
+//! one, the replaced one, or a version that somebody saved in that instant. The
+//! last one belongs back in its place, so the name of a temporary link tells the
+//! three apart, and which file it was made for.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{AtFlags, unlinkat};
+use rustix::fs::{AtFlags, FlockOperation, flock, unlinkat};
 use rustix::io::Errno;
-use rustix::process::{Pid, test_kill_process};
 
-use crate::attributes::Attributes;
 use crate::file::{Copy, FilePath, Stamp};
 use crate::opened::{Comparer, Opened};
-use crate::problem::Problem;
+use crate::problem::{Note, Problem};
 use crate::progress::Progress;
-use crate::scan::{Entry, entry};
+use crate::scan::Entry;
 
 const PREFIX: &str = ".hardfold-";
 
-/// The name of a temporary link that this process makes.
-pub(crate) fn name(attempt: u32) -> String {
-    format!("{PREFIX}{}-{attempt}", std::process::id())
+/// Makes names for temporary links. No run uses a name twice, and no two runs use
+/// the same.
+#[derive(Debug)]
+pub(crate) struct Names {
+    run: u64,
+    next: AtomicU64,
 }
 
-/// Who made a file with a name like that of a temporary link.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Maker {
-    Running,
-    Gone,
-}
-
-/// Returns nothing when `name` is not that of a temporary link.
-pub(crate) fn maker(name: &OsStr) -> Option<Maker> {
-    let numbers = name.as_bytes().strip_prefix(PREFIX.as_bytes())?;
-    let (process, attempt) = std::str::from_utf8(numbers).ok()?.split_once('-')?;
-    let is_number = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
-    if !is_number(process) || !is_number(attempt) || attempt.is_empty() {
-        return None;
+impl Names {
+    pub(crate) fn new() -> Self {
+        Self {
+            run: RandomState::new().hash_one(()),
+            next: AtomicU64::new(0),
+        }
     }
-    let process = Pid::from_raw(process.parse().ok()?)?;
-    // This process has made none yet, so its own number was used before.
-    let is_gone =
-        process == rustix::process::getpid() || test_kill_process(process) == Err(Errno::SRCH);
-    Some(if is_gone { Maker::Gone } else { Maker::Running })
+
+    /// A name for a link to `kept`, made to replace `replaced`, which is called
+    /// `name`.
+    pub(crate) fn next(&self, kept: &Stamp, replaced: &Stamp, name: &OsStr) -> String {
+        let (run, number) = (self.run, self.next.fetch_add(1, Ordering::Relaxed));
+        let (kept, replaced, name) = (kept.inode, replaced.inode, fingerprint(name));
+        format!("{PREFIX}{run:016x}-{number:x}-{kept:x}-{replaced:x}-{name:016x}")
+    }
+}
+
+/// What the name of a temporary link tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Label {
+    kept: u64,
+    replaced: u64,
+    name: u64,
+}
+
+impl Label {
+    fn read(name: &OsStr) -> Option<Self> {
+        let name = name.to_str()?.strip_prefix(PREFIX)?;
+        let mut numbers = name.split('-').map(|part| {
+            let is_number = part.bytes().all(|byte| byte.is_ascii_hexdigit());
+            is_number.then(|| u64::from_str_radix(part, 16).ok())?
+        });
+        let [_run, _number, kept, replaced, name] = std::array::from_fn(|_| numbers.next()?);
+        numbers.next().is_none().then_some(Self {
+            kept: kept?,
+            replaced: replaced?,
+            name: name?,
+        })
+    }
+}
+
+pub(crate) fn is_temporary(name: &OsStr) -> bool {
+    Label::read(name).is_some()
+}
+
+fn fingerprint(name: &OsStr) -> u64 {
+    let hash = blake3::hash(name.as_bytes());
+    hash.as_bytes()[..8]
+        .iter()
+        .fold(0, |number, byte| number << 8 | u64::from(*byte))
 }
 
 /// A leftover whose content is also in `target`.
@@ -63,100 +96,139 @@ pub struct Redundant {
     stamp: Stamp,
 }
 
-/// Looks for another name of the content of every leftover. One without is a
-/// problem, because it may be the only place that holds what somebody wrote.
-pub fn redundant(
-    leftovers: &[Entry],
-    entries: &[Entry],
-    progress: &Progress,
-) -> (Vec<Redundant>, Vec<Problem>) {
-    let mut names: HashMap<_, _> = leftovers
+/// What is known about the temporary links that a scan found.
+#[derive(Debug, Default)]
+pub struct Checked {
+    pub redundant: Vec<Redundant>,
+    pub notes: Vec<Note>,
+    pub problems: Vec<Problem>,
+}
+
+/// Finds out which of `leftovers` can go. One whose content is not where it
+/// belongs is a problem, because it may be the only place that holds what somebody
+/// saved.
+pub fn check(leftovers: &[Entry], entries: &[Entry], progress: &Progress) -> Checked {
+    let mut checked = Checked::default();
+    let mut kept: HashMap<(u64, u64), Option<&FilePath>> = leftovers
         .iter()
-        .map(|leftover| (leftover.stamp.id(), None))
+        .filter_map(|leftover| {
+            let label = Label::read(&leftover.path.name)?;
+            Some(((leftover.stamp.device, label.kept), None))
+        })
         .collect();
     for entry in entries {
-        if let Some(name) = names.get_mut(&entry.stamp.id()) {
+        if let Some(name) = kept.get_mut(&entry.stamp.id()) {
             name.get_or_insert(&entry.path);
         }
     }
     let mut comparer = Comparer::new();
-    let (mut redundant, mut problems) = (Vec::new(), Vec::new());
     for leftover in leftovers {
-        let found = match names.get(&leftover.stamp.id()) {
-            Some(Some(path)) => Ok(Some(((*path).clone(), 0))),
-            _ => same_content_beside(leftover, &mut comparer, progress).map(|path| {
-                let freed = if leftover.links == 1 {
-                    leftover.stamp.size
-                } else {
-                    0
-                };
-                path.map(|path| (path, freed))
+        let path = || leftover.path.to_path_buf();
+        match is_in_use(&leftover.path) {
+            Ok(false) => {}
+            Ok(true) => {
+                checked.notes.push(Note::InUse(path()));
+                continue;
+            }
+            Err(source) => {
+                let path = path();
+                checked.problems.push(Problem::Remove { path, source });
+                continue;
+            }
+        }
+        match find_target(leftover, &kept, &mut comparer, progress) {
+            Ok(Found::Redundant(redundant)) => checked.redundant.push(redundant),
+            Ok(Found::Unique { replaced }) => checked.problems.push(Problem::Unique {
+                path: path(),
+                replaced: replaced.map(|path| path.to_path_buf()),
             }),
-        };
-        match found {
-            Ok(Some((target, freed))) => redundant.push(Redundant {
-                path: leftover.path.clone(),
-                target,
-                freed,
-                stamp: leftover.stamp,
-            }),
-            Ok(None) => problems.push(Problem::Unique {
-                path: leftover.path.to_path_buf(),
-            }),
-            Err(problem) => problems.push(problem),
+            Err(problem) => checked.problems.push(problem),
         }
     }
-    (redundant, problems)
+    checked
 }
 
-/// A file in the same directory that a hard link could replace the leftover by.
-fn same_content_beside(
+/// A run holds a lock on the directory for as long as its temporary link is there.
+/// The lock is gone when the run is, also when that ran in another container.
+pub(crate) fn is_in_use(path: &FilePath) -> io::Result<bool> {
+    let directory = path.open_directory()?;
+    match flock(&directory, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(false),
+        Err(Errno::WOULDBLOCK) => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
+enum Found {
+    Redundant(Redundant),
+    Unique { replaced: Option<FilePath> },
+}
+
+fn find_target(
     leftover: &Entry,
+    kept: &HashMap<(u64, u64), Option<&FilePath>>,
     comparer: &mut Comparer,
     progress: &Progress,
-) -> Result<Option<FilePath>, Problem> {
-    let read_error = |source| Problem::Read {
+) -> Result<Found, Problem> {
+    let Some(label) = Label::read(&leftover.path.name) else {
+        return Ok(Found::Unique { replaced: None });
+    };
+    let replaced = made_for(leftover, label).map_err(|source| Problem::Read {
         path: leftover.path.to_path_buf(),
         source,
-    };
-    let copy = Copy::from(leftover.clone());
-    let opened = Opened::new(&copy)?;
-    let attributes = Attributes::read(&opened.file).map_err(read_error)?;
-    for beside in beside(leftover).map_err(read_error)? {
-        let beside = Copy::from(beside);
-        // What cannot be read is not known to have the content.
-        let Ok(other) = Opened::new(&beside) else {
-            continue;
-        };
-        if Attributes::read(&other.file).is_ok_and(|other| other == attributes)
-            && comparer.is_equal(&opened, &other, progress, &|| false)? == Some(true)
-        {
-            return Ok(beside.paths.into_iter().next());
+    })?;
+    // A version that somebody saved is neither of the two files that the run knew.
+    // Only the file it was made for may stand in for it.
+    let is_known = [label.kept, label.replaced].contains(&leftover.stamp.inode);
+    let kept = kept.get(&(leftover.stamp.device, label.kept)).copied();
+    let kept = kept.flatten().filter(|_| is_known);
+    for target in replaced.iter().chain(kept) {
+        if has_content_of(target, leftover, comparer, progress)? {
+            let is_last_name =
+                leftover.links == 1 && target.copy().is_ok_and(|target| target.links > 0);
+            return Ok(Found::Redundant(Redundant {
+                path: leftover.path.clone(),
+                target: target.clone(),
+                freed: if is_last_name { leftover.space } else { 0 },
+                stamp: leftover.stamp,
+            }));
+        }
+    }
+    Ok(Found::Unique { replaced })
+}
+
+/// The file whose place the temporary link was made to take.
+fn made_for(leftover: &Entry, label: Label) -> io::Result<Option<FilePath>> {
+    for child in fs::read_dir(leftover.path.directory_or_current())? {
+        let name: OsString = child?.file_name();
+        if fingerprint(&name) == label.name {
+            let directory = Arc::clone(&leftover.path.directory);
+            return Ok(Some(FilePath::new(directory, name)));
         }
     }
     Ok(None)
 }
 
-/// The files in the directory of the leftover that have its size, by name.
-fn beside(leftover: &Entry) -> io::Result<Vec<Entry>> {
-    let directory = &leftover.path.directory;
-    let mut found = Vec::new();
-    for child in fs::read_dir(leftover.path.directory_or_current())? {
-        let child = child?;
-        let name = child.file_name();
-        if maker(&name).is_some() {
-            continue;
-        }
-        let Ok(metadata) = child.metadata() else {
-            continue;
-        };
-        if metadata.is_file() && metadata.len() == leftover.stamp.size {
-            let path = FilePath::new(Arc::clone(directory), name);
-            found.push(entry(path, &metadata));
-        }
+fn has_content_of(
+    target: &FilePath,
+    leftover: &Entry,
+    comparer: &mut Comparer,
+    progress: &Progress,
+) -> Result<bool, Problem> {
+    let leftover = Copy::from(leftover.clone());
+    let leftover = Opened::new(&leftover)?;
+    // What cannot be read is not known to have the content.
+    let Ok(target) = target.copy() else {
+        return Ok(false);
+    };
+    let Ok(target) = Opened::new(&target) else {
+        return Ok(false);
+    };
+    if leftover.stamp.is_same_file(&target.stamp) {
+        return Ok(true);
     }
-    found.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    Ok(found)
+    Ok(leftover.attributes == target.attributes
+        && comparer.is_equal(&leftover, &target, progress, &|| false)? == Some(true))
 }
 
 impl Redundant {
@@ -207,35 +279,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reads_what_it_wrote() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let stamp = |name: &str| {
+            let path = directory.path().join(name);
+            fs::write(&path, name).unwrap();
+            Stamp::from(&fs::metadata(path).unwrap())
+        };
+        let (kept, replaced) = (stamp("kept"), stamp("replaced"));
+        let names = Names::new();
+        let name = names.next(&kept, &replaced, OsStr::new("replaced"));
+        let label = Label {
+            kept: kept.inode,
+            replaced: replaced.inode,
+            name: fingerprint(OsStr::new("replaced")),
+        };
+        assert_eq!(Label::read(OsStr::new(&name)), Some(label));
+        assert_ne!(name, names.next(&kept, &replaced, OsStr::new("replaced")));
+    }
+
+    #[test]
     fn knows_its_own_names_only() {
         for other in [
             "file",
             ".hardfold",
             ".hardfold-",
             ".hardfold-notes",
-            ".hardfold-1",
-            ".hardfold-1-",
-            ".hardfold--1",
-            ".hardfold-0-1",
-            ".hardfold-1-2.txt",
-            ".hardfold-99999999999-1",
+            ".hardfold-1-2",
+            ".hardfold-1-2-3-4",
+            ".hardfold-1-2-3-4-",
+            ".hardfold-1-2-3-4-5-6",
+            ".hardfold-1-2-3-4-5.txt",
+            ".hardfold-1-2-3-+4-5",
+            ".hardfold-1-2-3-4-11111111111111111",
         ] {
-            assert_eq!(maker(OsStr::new(other)), None, "{other}");
+            assert!(!is_temporary(OsStr::new(other)), "{other}");
         }
-    }
-
-    #[test]
-    fn tells_a_running_maker_from_one_that_is_gone() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .unwrap();
-        let of_child = format!("{PREFIX}{}-0", child.id());
-        assert_eq!(maker(OsStr::new(&of_child)), Some(Maker::Running));
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert_eq!(maker(OsStr::new(&of_child)), Some(Maker::Gone));
-        assert_eq!(maker(OsStr::new(&name(3))), Some(Maker::Gone));
-        assert_eq!(maker(OsStr::new(".hardfold-1-0")), Some(Maker::Running));
+        assert!(is_temporary(OsStr::new(".hardfold-1-2-3-4-5")));
     }
 }

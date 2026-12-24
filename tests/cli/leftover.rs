@@ -1,15 +1,27 @@
 use std::fs::{self, Permissions};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::common::{Tree, is_root};
 
-/// The name that a process that has ended would have given a temporary link.
-fn name_of_a_dead_run() -> String {
-    let mut child = Command::new("true").spawn().unwrap();
-    child.wait().unwrap();
-    format!(".hardfold-{}-0", child.id())
+/// The name of a temporary link that was made to replace `replaced` by `kept`.
+fn temporary(kept: u64, replaced: u64, name: &str) -> String {
+    let hash = blake3::hash(name.as_bytes()).to_hex();
+    format!(
+        ".hardfold-0123456789abcdef-0-{kept:x}-{replaced:x}-{}",
+        &hash[..16]
+    )
+}
+
+/// A tree in which a run was killed right after it exchanged `b` for a link to
+/// `a`. Returns the name that holds the replaced file.
+fn killed_after_the_exchange() -> (Tree, String) {
+    let tree = Tree::new(&[("a", "text"), ("b", "text")]);
+    let name = temporary(tree.inode("a"), tree.inode("b"), "b");
+    fs::rename(tree.path("b"), tree.path(&name)).unwrap();
+    fs::hard_link(tree.path("a"), tree.path("b")).unwrap();
+    (tree, name)
 }
 
 /// Every name with its content.
@@ -28,13 +40,11 @@ fn contents(tree: &Tree) -> Vec<(String, String)> {
 
 #[test]
 fn removes_the_replaced_file_of_a_run_that_was_killed() {
-    let name = name_of_a_dead_run();
-    let tree = Tree::new(&[("a", "text"), (&name, "text")]);
-    fs::hard_link(tree.path("a"), tree.path("b")).unwrap();
+    let (tree, name) = killed_after_the_exchange();
     let dry = tree.run(&["link", "--dry-run", "."]);
     assert_eq!(
         dry.stdout,
-        format!("would remove ./{name} with the content of ./a\n")
+        format!("would remove ./{name} with the content of ./b\n")
     );
     assert_eq!(
         dry.stderr,
@@ -44,7 +54,7 @@ fn removes_the_replaced_file_of_a_run_that_was_killed() {
     assert_eq!(
         json.stdout,
         format!(
-            "{{\"action\":\"removed\",\"path\":\"./{name}\",\"target\":\"./a\",\"freed\":4}}\n"
+            "{{\"action\":\"removed\",\"path\":\"./{name}\",\"target\":\"./b\",\"freed\":4}}\n"
         )
     );
     assert_eq!(
@@ -60,8 +70,9 @@ fn removes_the_replaced_file_of_a_run_that_was_killed() {
 
 #[test]
 fn removes_the_new_name_of_a_run_that_was_killed_and_links_the_rest() {
-    let name = name_of_a_dead_run();
     let tree = Tree::new(&[("in/a", "text"), ("in/deep/b", "text")]);
+    tree.age("in/a", 1000);
+    let name = temporary(tree.inode("in/a"), tree.inode("in/deep/b"), "b");
     let leftover = tree.path("in/deep").join(&name);
     fs::hard_link(tree.path("in/a"), &leftover).unwrap();
     let dry = tree.run(&["link", "--dry-run", "in"]);
@@ -72,7 +83,7 @@ fn removes_the_new_name_of_a_run_that_was_killed_and_links_the_rest() {
     let run = tree.run(&["link", "--yes", "in"]);
     assert_eq!(
         run.stdout,
-        format!("linked in/deep/b to in/a\nremoved in/deep/{name} with the content of in/a\n")
+        format!("linked in/deep/b to in/a\nremoved in/deep/{name} with the content of in/deep/b\n")
     );
     assert_eq!(
         run.stderr,
@@ -83,16 +94,35 @@ fn removes_the_new_name_of_a_run_that_was_killed_and_links_the_rest() {
 }
 
 #[test]
-fn keeps_a_leftover_that_may_be_the_only_copy() {
-    let name = name_of_a_dead_run();
-    let tree = Tree::new(&[("a", "text"), (&name, "TEXT")]);
+fn removes_the_new_name_when_the_file_it_was_made_for_is_gone() {
+    let tree = Tree::new(&[("in/a", "text"), ("in/deep/b", "text")]);
+    let name = temporary(tree.inode("in/a"), tree.inode("in/deep/b"), "b");
+    let leftover = tree.path("in/deep").join(&name);
+    fs::hard_link(tree.path("in/a"), &leftover).unwrap();
+    fs::remove_file(tree.path("in/deep/b")).unwrap();
+    let run = tree.run(&["link", "--yes", "--quiet", "in"]);
+    assert_eq!(
+        run.stdout,
+        format!("removed in/deep/{name} with the content of in/a\n")
+    );
+    assert!(!leftover.exists());
+}
+
+/// Somebody saved a new version in the instant before the exchange, and the run
+/// was killed before it could put that back.
+#[test]
+fn keeps_a_newer_version_and_says_where_it_belongs() {
+    let (tree, name) = killed_after_the_exchange();
+    tree.write("saved", b"TEXT");
+    fs::rename(tree.path("saved"), tree.path(&name)).unwrap();
+    tree.write("same as the new version", b"TEXT");
     let run = tree.run(&["link", "--yes", "--quiet", "."]);
     assert_eq!(run.stdout, "");
     assert_eq!(
         run.stderr,
         format!(
-            "hardfold: ./{name} was left behind by a run that was killed, and no other file is \
-             known to have its content. Look at it before removing it\n"
+            "hardfold: ./{name} was left behind by a run that was killed, and may hold a newer \
+             version of ./b. Compare the two and keep the right one\n"
         )
     );
     assert_eq!(run.code, Some(1));
@@ -101,17 +131,32 @@ fn keeps_a_leftover_that_may_be_the_only_copy() {
 
 #[test]
 fn keeps_a_leftover_with_other_permissions() {
-    let name = name_of_a_dead_run();
-    let tree = Tree::new(&[("a", "text"), (&name, "text")]);
+    let (tree, name) = killed_after_the_exchange();
     fs::set_permissions(tree.path(&name), Permissions::from_mode(0o600)).unwrap();
     assert_eq!(tree.run(&["link", "--yes", "."]).code, Some(1));
     assert!(tree.path(&name).exists());
 }
 
 #[test]
-fn leaves_the_links_of_a_running_process_alone() {
-    let name = format!(".hardfold-{}-0", std::process::id());
-    let tree = Tree::new(&[("a", "text"), (&name, "text")]);
+fn keeps_a_leftover_whose_file_is_gone() {
+    let (tree, name) = killed_after_the_exchange();
+    fs::remove_file(tree.path("a")).unwrap();
+    fs::remove_file(tree.path("b")).unwrap();
+    let run = tree.run(&["link", "--yes", "--quiet", "."]);
+    assert!(
+        run.stderr.contains("the file it was made for is gone"),
+        "{}",
+        run.stderr
+    );
+    assert!(tree.path(&name).exists());
+}
+
+#[test]
+fn leaves_a_directory_alone_where_another_run_works() {
+    use rustix::fs::{FlockOperation, flock};
+    let (tree, name) = killed_after_the_exchange();
+    let directory = fs::File::open(tree.path(".")).unwrap();
+    flock(&directory, FlockOperation::LockShared).unwrap();
     let run = tree.run(&["link", "--yes", "."]);
     assert_eq!(run.stdout, "");
     assert!(
@@ -126,13 +171,11 @@ fn leaves_the_links_of_a_running_process_alone() {
 
 #[test]
 fn find_changes_nothing_and_says_what_removes_a_leftover() {
-    let name = name_of_a_dead_run();
-    let tree = Tree::new(&[("a", "text"), (&name, "text")]);
+    let (tree, name) = killed_after_the_exchange();
     let run = tree.run(&["find", "."]);
-    assert_eq!(run.stdout, "");
     assert!(
         run.stderr.contains(&format!(
-            "skipped ./{name}: left behind by a run that was killed. hardfold link removes it"
+            "skipped ./{name}: left behind by a run that was killed. hardfold link cleans it up"
         )),
         "{}",
         run.stderr
@@ -145,14 +188,13 @@ fn a_leftover_in_a_closed_directory_is_reported() {
     if is_root() {
         return;
     }
-    let name = name_of_a_dead_run();
-    let tree = Tree::new(&[("in/a", "text"), (&format!("in/{name}"), "text")]);
-    fs::set_permissions(tree.path("in"), Permissions::from_mode(0o500)).unwrap();
-    let run = tree.run(&["link", "--yes", "--quiet", "in"]);
-    fs::set_permissions(tree.path("in"), Permissions::from_mode(0o700)).unwrap();
+    let (tree, name) = killed_after_the_exchange();
+    fs::set_permissions(tree.path("."), Permissions::from_mode(0o500)).unwrap();
+    let run = tree.run(&["link", "--yes", "--quiet", "."]);
+    fs::set_permissions(tree.path("."), Permissions::from_mode(0o700)).unwrap();
     assert_eq!(
         run.stderr,
-        format!("hardfold: cannot remove in/{name}: Permission denied (os error 13)\n")
+        format!("hardfold: cannot remove ./{name}: Permission denied (os error 13)\n")
     );
     assert_eq!(run.code, Some(1));
 }

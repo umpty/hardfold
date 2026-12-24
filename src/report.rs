@@ -4,6 +4,7 @@ use std::os::unix::ffi::OsStrExt;
 
 use serde::Serialize;
 
+use crate::attributes::Difference;
 use crate::file::{Copy, FilePath};
 use crate::group::Group;
 use crate::leftover::Redundant;
@@ -212,12 +213,15 @@ impl<W: Write> Report<W> {
             difference,
         } = distinct;
         match self.format {
-            Format::Text => self.text(
-                "left alone",
-                path,
-                &format!("with other {difference} than"),
-                other,
-            ),
+            Format::Text => {
+                let relation = match difference {
+                    Difference::NamesElsewhere => {
+                        "with a name outside the paths and the content of".to_owned()
+                    }
+                    difference => format!("with other {difference} than"),
+                };
+                self.text("left alone", path, &relation, other)
+            }
             Format::Json => self.json(&JsonAction {
                 difference: Some(difference.to_string()),
                 ..JsonAction::new("distinct", path, other)

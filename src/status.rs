@@ -1,7 +1,7 @@
 use std::io::{self, IsTerminal, Write};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
 
 use crate::progress::Progress;
@@ -37,15 +37,17 @@ impl Status {
         let ticker = (is_wanted && !is_dumb && io::stderr().is_terminal()).then(|| {
             let shared = Arc::clone(&shared);
             let (sender, receiver) = mpsc::channel();
-            let thread = thread::spawn(move || {
+            let thread = Builder::new().spawn(move || {
                 let mut pause = FIRST;
                 while receiver.recv_timeout(pause) == Err(RecvTimeoutError::Timeout) {
                     shared.draw(work);
                     pause = EVERY;
                 }
             });
-            (sender, thread)
+            // The line is a convenience, and the work goes on without it.
+            Some((sender, thread.ok()?))
         });
+        let ticker = ticker.flatten();
         Self { shared, ticker }
     }
 

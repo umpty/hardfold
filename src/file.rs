@@ -148,6 +148,8 @@ pub struct Copy {
     pub stamp: Stamp,
     /// How many names the file has in total, also outside the scanned paths.
     pub links: u64,
+    /// The space it takes on the disk, and no more than its size.
+    pub space: u64,
 }
 
 impl From<Entry> for Copy {
@@ -156,6 +158,7 @@ impl From<Entry> for Copy {
             paths: vec![entry.path],
             stamp: entry.stamp,
             links: entry.links,
+            space: entry.space,
         }
     }
 }
@@ -170,7 +173,7 @@ impl Copy {
         if self.has_names_elsewhere() {
             0
         } else {
-            self.stamp.size
+            self.space
         }
     }
 

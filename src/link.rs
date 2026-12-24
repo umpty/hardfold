@@ -14,13 +14,16 @@ use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::thread;
+use std::thread::{self, Builder};
+use std::time::{Duration, Instant};
 
-use rustix::fs::{AtFlags, RenameFlags, linkat, renameat, renameat_with, statat, unlinkat};
+use rustix::fs::{
+    AtFlags, FlockOperation, RenameFlags, flock, linkat, renameat_with, statat, unlinkat,
+};
 use rustix::io::Errno;
 
 use crate::file::{FilePath, Stamp};
-use crate::leftover;
+use crate::leftover::Names;
 use crate::opened::{Comparer, Opened};
 use crate::plan::Class;
 use crate::problem::Problem;
@@ -28,6 +31,9 @@ use crate::progress::Progress;
 
 /// Events that may wait for the reporter before the workers pause.
 const QUEUE: usize = 1024;
+
+/// How long to wait for another run that cleans up in the same directory.
+const PATIENCE: Duration = Duration::from_secs(1);
 
 /// What a file system without support for exchanging two names answers.
 const CANNOT_EXCHANGE: [Errno; 4] = [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP];
@@ -51,6 +57,8 @@ pub enum Stopped {
     Asked,
     /// The caller could not take an event.
     Report(io::Error),
+    /// The system started no thread.
+    Threads(io::Error),
 }
 
 /// Links every duplicate in `classes` to the file it is a duplicate of, several
@@ -71,16 +79,28 @@ pub fn link<'a>(
     let should_stop = || is_report_broken.load(Ordering::Relaxed) || should_stop();
     let (sender, receiver) = mpsc::sync_channel(QUEUE);
     let next = AtomicUsize::new(0);
+    let names = Names::new();
     let mut result = Ok(());
     thread::scope(|scope| {
+        let mut has_worker = false;
         for _ in 0..threads.get().min(classes.len()) {
             let worker = Worker {
                 comparer: Comparer::new(),
                 progress,
                 should_stop: &should_stop,
                 events: sender.clone(),
+                names: &names,
             };
-            scope.spawn(|| worker.run(classes, &next));
+            let next = &next;
+            match Builder::new().spawn_scoped(scope, move || worker.run(classes, next)) {
+                Ok(_) => has_worker = true,
+                Err(error) if !has_worker => {
+                    result = Err(Stopped::Threads(error));
+                    break;
+                }
+                // Fewer threads do the work.
+                Err(_) => break,
+            }
         }
         drop(sender);
         for event in receiver {
@@ -104,6 +124,7 @@ struct Worker<'a, 'r, S> {
     progress: &'r Progress,
     should_stop: &'r S,
     events: SyncSender<Event<'a>>,
+    names: &'r Names,
 }
 
 impl<'a, S: Fn() -> bool> Worker<'a, '_, S> {
@@ -157,13 +178,19 @@ impl<'a, S: Fn() -> bool> Worker<'a, '_, S> {
             if (self.should_stop)() {
                 break;
             }
-            match replace(keep, &mut duplicate, path, |_| ()) {
+            match replace(keep, &mut duplicate, path, self.names, |_| ()) {
                 Ok(Replaced::Yes) => self.send(Event::Linked {
                     path,
                     target: &keep.copy.paths[0],
                     freed: copy.freed_by(index),
                 }),
-                Ok(Replaced::KeepIsFull) => return Some(duplicate),
+                Ok(Replaced::KeepIsFull) => {
+                    self.send(Event::Failed(Problem::Link {
+                        path: path.to_path_buf(),
+                        source: Errno::MLINK.into(),
+                    }));
+                    return duplicate.synced().ok();
+                }
                 Err(problem) => self.send(Event::Failed(problem)),
             }
         }
@@ -192,6 +219,7 @@ fn replace(
     keep: &mut Opened,
     duplicate: &mut Opened,
     path: &FilePath,
+    names: &Names,
     mut at: impl FnMut(Moment),
 ) -> Result<Replaced, Problem> {
     let changed = || Problem::Changed {
@@ -205,6 +233,7 @@ fn replace(
         path: path.to_path_buf(),
         source,
     })?;
+    lock(&directory).map_err(error)?;
 
     at(Moment::BeforeLink);
     if !keep.is_untouched() {
@@ -213,7 +242,8 @@ fn replace(
     if !duplicate.is_untouched() || !duplicate.is_named(&directory, &path.name) {
         return Err(changed());
     }
-    let spare = match Spare::new(keep, &directory, path) {
+    let name = names.next(&keep.stamp, &duplicate.stamp, &path.name);
+    let spare = match Spare::new(keep, &directory, path, name) {
         Ok(spare) => spare,
         Err(Errno::MLINK) => return Ok(Replaced::KeepIsFull),
         Err(cause) => return Err(error(cause)),
@@ -229,7 +259,10 @@ fn replace(
     match exchanged {
         Ok(()) => {}
         Err(cause) if CANNOT_EXCHANGE.contains(&cause) => {
-            return overwrite(keep, duplicate, path, spare);
+            spare.remove()?;
+            return Err(Problem::NoExchange {
+                path: path.to_path_buf(),
+            });
         }
         Err(cause) => {
             spare.remove()?;
@@ -237,9 +270,9 @@ fn replace(
         }
     }
 
-    let is_expected = duplicate.is_named(&directory, spare.name.as_ref())
-        && duplicate.is_untouched_except_links()
-        && keep.is_untouched_except_links();
+    let is_duplicate_untouched = duplicate.is_named(&directory, spare.name.as_ref())
+        && duplicate.is_untouched_except_links();
+    let is_expected = is_duplicate_untouched && keep.is_untouched_except_links();
     let removed = if is_expected {
         unlinkat(&directory, &spare.name, AtFlags::empty())
     } else {
@@ -247,40 +280,36 @@ fn replace(
     };
     if let Err(cause) = removed {
         put_back(&directory, keep, path, spare)?;
-        return Err(if is_expected { error(cause) } else { changed() });
+        return Err(if is_expected {
+            error(cause)
+        } else if is_duplicate_untouched {
+            Problem::KeptChanged {
+                path: path.to_path_buf(),
+                keep: keep.copy.paths[0].to_path_buf(),
+            }
+        } else {
+            changed()
+        });
     }
     keep.accept_links();
     duplicate.accept_links();
     Ok(Replaced::Yes)
 }
 
-/// For file systems that cannot exchange two names: checks, then renames over
-/// the duplicate. The time between the two is a few microseconds.
-fn overwrite(
-    keep: &mut Opened,
-    duplicate: &mut Opened,
-    path: &FilePath,
-    spare: Spare,
-) -> Result<Replaced, Problem> {
-    let is_expected = duplicate.is_named(spare.directory, &path.name)
-        && duplicate.is_untouched()
-        && keep.is_untouched_except_links();
-    if !is_expected {
-        spare.remove()?;
-        return Err(Problem::Changed {
-            path: path.to_path_buf(),
-        });
+/// Shows other runs that a temporary link in this directory is in use, until the
+/// directory is closed. A file system without locks has none to respect.
+fn lock(directory: &OwnedFd) -> Result<(), Errno> {
+    let start = Instant::now();
+    loop {
+        match flock(directory, FlockOperation::NonBlockingLockShared) {
+            Err(Errno::INTR) => {}
+            Err(Errno::WOULDBLOCK) if start.elapsed() < PATIENCE => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(Errno::WOULDBLOCK) => return Err(Errno::WOULDBLOCK),
+            _ => return Ok(()),
+        }
     }
-    if let Err(error) = renameat(spare.directory, &spare.name, spare.directory, &path.name) {
-        spare.remove()?;
-        return Err(Problem::Link {
-            path: path.to_path_buf(),
-            source: error.into(),
-        });
-    }
-    keep.accept_links();
-    duplicate.accept_links();
-    Ok(Replaced::Yes)
 }
 
 /// Undoes an exchange, so that the name holds what was there before or what
@@ -329,29 +358,24 @@ struct Spare<'a> {
 }
 
 impl<'a> Spare<'a> {
-    fn new(keep: &Opened, directory: &'a OwnedFd, path: &'a FilePath) -> Result<Self, Errno> {
-        const ATTEMPTS: u32 = 1000;
-        for attempt in 0..ATTEMPTS {
-            let name = leftover::name(attempt);
-            match linkat(
-                &keep.directory,
-                &keep.copy.paths[0].name,
-                directory,
-                &name,
-                AtFlags::empty(),
-            ) {
-                Ok(()) => {
-                    return Ok(Self {
-                        directory,
-                        path,
-                        name,
-                    });
-                }
-                Err(Errno::EXIST) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(Errno::EXIST)
+    fn new(
+        keep: &Opened,
+        directory: &'a OwnedFd,
+        path: &'a FilePath,
+        name: String,
+    ) -> Result<Self, Errno> {
+        linkat(
+            &keep.directory,
+            &keep.copy.paths[0].name,
+            directory,
+            &name,
+            AtFlags::empty(),
+        )?;
+        Ok(Self {
+            directory,
+            path,
+            name,
+        })
     }
 
     fn stamp(&self) -> Result<Stamp, Errno> {

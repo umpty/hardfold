@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 use rustix::fs::{AtFlags, statat};
 use rustix::io::Errno;
 
+use crate::attributes::Attributes;
 use crate::file::{Copy, Stamp, current_stamp};
 use crate::group::BLOCK;
 use crate::problem::Problem;
@@ -19,6 +20,7 @@ pub(crate) struct Opened<'a> {
     pub(crate) directory: OwnedFd,
     pub(crate) file: OwnedFd,
     pub(crate) stamp: Stamp,
+    pub(crate) attributes: Attributes,
 }
 
 impl<'a> Opened<'a> {
@@ -30,6 +32,10 @@ impl<'a> Opened<'a> {
                 source,
             })?;
         let file = copy.open()?;
+        let attributes = Attributes::read(&file).map_err(|source| Problem::Read {
+            path: copy.paths[0].to_path_buf(),
+            source,
+        })?;
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
         thread::sleep(time_to_settle(copy.stamp.modified, now.unwrap_or_default()));
         Ok(Self {
@@ -37,6 +43,7 @@ impl<'a> Opened<'a> {
             directory,
             file,
             stamp: copy.stamp,
+            attributes,
         })
     }
 
@@ -53,17 +60,24 @@ impl<'a> Opened<'a> {
         current_stamp(&self.file).is_ok_and(|stamp| stamp == self.stamp)
     }
 
+    /// A new or removed link and a new attribute both show as a new change time, so
+    /// the attributes are read again to tell them apart.
     pub(crate) fn is_untouched_except_links(&self) -> bool {
-        current_stamp(&self.file).is_ok_and(|stamp| stamp.is_same_except_links(&self.stamp))
+        self.stamp_after_links().is_some()
     }
 
     /// Accepts the change time that a new or removed link caused.
     pub(crate) fn accept_links(&mut self) {
-        if let Ok(stamp) = current_stamp(&self.file)
-            && stamp.is_same_except_links(&self.stamp)
-        {
+        if let Some(stamp) = self.stamp_after_links() {
             self.stamp = stamp;
         }
+    }
+
+    fn stamp_after_links(&self) -> Option<Stamp> {
+        let stamp = current_stamp(&self.file).ok()?;
+        let attributes = Attributes::read(&self.file).ok()?;
+        let is_same = stamp.is_same_except_links(&self.stamp) && attributes == self.attributes;
+        is_same.then_some(stamp)
     }
 
     /// Whether `name` in `directory` is this file.

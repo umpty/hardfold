@@ -12,7 +12,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
 use crate::group::{Group, Groups, group};
-use crate::leftover::{Redundant, redundant};
+use crate::leftover::{self, Redundant};
 use crate::limits::threads_within_open_files;
 use crate::link::{Event, Stopped, link};
 use crate::pattern::Pattern;
@@ -62,17 +62,24 @@ Files are linked when their content, owner, permissions, flags, access control
 list and extended attributes are equal. The kept file is one with another name
 outside the paths, otherwise the oldest, and all names then have its
 modification time. A change to a linked file shows under each of its names.
+Any other file with a name outside the paths is left alone, because linking it
+would free nothing and part it from that name.
 
-A run that was killed can leave a file named .hardfold- and two numbers. It is
-removed once its content was found under another name.
+A run that was killed can leave a file whose name starts with .hardfold-. It is
+removed when its content is where it belongs, and reported when it is not.
+
+--dry-run cannot foresee what only the attempt tells: a file system without hard
+links or without a way to exchange two names, and the limit on links to a file.
 
 With --json every line is one file:
   action      linked, would_link, removed, would_remove or distinct
   path        the file. path_hex is added when it is not UTF-8
   target      the file it is linked to or compared with, or that has the content
               of a removed one. target_hex likewise
-  freed       bytes freed, for every action but distinct
-  difference  why the file was left alone, for distinct
+  freed       bytes freed at most, for every action but distinct
+  difference  why the file was left alone, for distinct: file system, owner,
+              permissions, flags, access control list, extended attributes,
+              modification time or names elsewhere
 
 Examples:
   hardfold link --dry-run ~/Pictures
@@ -133,8 +140,8 @@ struct Selection {
     /// Leave out files and directories with this name. * and ? are wildcards
     #[arg(long, value_name = "NAME")]
     exclude: Vec<Pattern>,
-    /// Files to read at the same time, by default two per processor. 1 is best
-    /// for a disk with moving parts
+    /// Files to read at the same time, by default one per processor and at most 8.
+    /// 1 is best for a disk with moving parts
     #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u16).range(1..=MAX_THREADS))]
     threads: Option<u16>,
     /// Write one JSON object per line
@@ -174,15 +181,14 @@ impl clap::builder::TypedValueParser for PathParser {
 
 impl Selection {
     fn threads(&self) -> NonZeroUsize {
-        // Most of the time goes into waiting for the disk, so more threads than
-        // processors are worth it.
-        const PER_PROCESSOR: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
+        // More threads than this slow each other down in the kernel.
+        const MOST: NonZeroUsize = NonZeroUsize::MIN.saturating_add(7);
         let asked = self
             .threads
             .and_then(|threads| NonZeroUsize::new(threads.into()));
         threads_within_open_files(asked.unwrap_or_else(|| {
             let processors = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-            processors.saturating_mul(PER_PROCESSOR)
+            processors.min(MOST)
         }))
     }
 
@@ -206,7 +212,16 @@ pub fn main() -> ExitCode {
     };
     let result = match cli.command {
         Command::Find(selection) => run_find(&selection),
-        Command::Link(link) => run_link(&link),
+        Command::Link(link) => run_link(&link).map_err(|failure| match failure {
+            // Nobody reads on, so nobody learns that the rest was not linked.
+            Failure::Output(error) if !link.dry_run => {
+                complain(&format!(
+                    "stopped, because the output cannot be written: {error}"
+                ));
+                Failure::Told
+            }
+            failure => failure,
+        }),
         Command::Completions { shell } => print(&completions(shell)),
         Command::Man { command } => manual(command).and_then(|page| print(&page)),
     };
@@ -366,9 +381,10 @@ fn run_link(link: &Link) -> Result<ExitCode, Failure> {
     let mut code = ExitCode::SUCCESS;
     let mut leftovers = Vec::new();
     let groups = examine(selection, &mut code, |scan, progress| {
-        let (found, problems) = redundant(&scan.leftovers, &scan.entries, progress);
-        leftovers = found;
-        scan.problems.extend(problems);
+        let checked = leftover::check(&scan.leftovers, &scan.entries, progress);
+        leftovers = checked.redundant;
+        scan.notes.extend(checked.notes);
+        scan.problems.extend(checked.problems);
     })?;
     let times = if link.same_time {
         Times::MustMatch
@@ -568,10 +584,9 @@ fn link_all(
             let number = u8::try_from(signal.load(Ordering::Relaxed)).unwrap_or_default();
             Ok(ExitCode::from(KILLED_BY_SIGNAL + number))
         }
-        Err(Stopped::Report(error)) => {
-            complain(&format!(
-                "stopped, because the output cannot be written: {error}"
-            ));
+        Err(Stopped::Report(error)) => Err(Failure::Output(error)),
+        Err(Stopped::Threads(error)) => {
+            complain(&format!("cannot start a thread: {error}"));
             Err(Failure::Told)
         }
     }

@@ -1,6 +1,5 @@
 //! Name patterns with `*` and `?`.
 
-use std::convert::Infallible;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::str::FromStr;
@@ -10,10 +9,17 @@ use std::str::FromStr;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pattern(String);
 
-impl FromStr for Pattern {
-    type Err = Infallible;
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("use the name of a file or directory, without a /")]
+pub struct InvalidPattern;
 
-    fn from_str(text: &str) -> Result<Self, Infallible> {
+impl FromStr for Pattern {
+    type Err = InvalidPattern;
+
+    fn from_str(text: &str) -> Result<Self, InvalidPattern> {
+        if text.is_empty() || text.contains('/') {
+            return Err(InvalidPattern);
+        }
         Ok(Self(text.to_owned()))
     }
 }
@@ -68,8 +74,7 @@ mod tests {
     use proptest::prelude::*;
 
     fn matches(pattern: &str, name: &str) -> bool {
-        let Ok(pattern) = pattern.parse::<Pattern>();
-        pattern.matches(OsStr::new(name))
+        Pattern(pattern.to_owned()).matches(OsStr::new(name))
     }
 
     #[test]
@@ -84,11 +89,18 @@ mod tests {
     }
 
     #[test]
+    fn refuses_what_no_name_can_match() {
+        for text in ["", ".git/", "a/b"] {
+            assert_eq!(text.parse::<Pattern>(), Err(InvalidPattern), "{text}");
+        }
+    }
+
+    #[test]
     fn question_mark_is_one_character() {
         assert!(matches("1?3", "1é3"));
         assert!(!matches("12?", "12"));
         assert!(!matches("12?", "1234"));
-        let Ok(pattern) = "a?b".parse::<Pattern>();
+        let pattern: Pattern = "a?b".parse().unwrap();
         assert!(pattern.matches(OsStr::from_bytes(b"a\xffb")));
     }
 

@@ -14,8 +14,9 @@ Options:
                           or 1M. Empty files are always left out [default: 1]
       --exclude <NAME>    Leave out files and directories with this name. * and
                           ? are wildcards
-      --threads <NUMBER>  Files to read at the same time, by default two per
-                          processor. 1 is best for a disk with moving parts
+      --threads <NUMBER>  Files to read at the same time, by default one per
+                          processor and at most 8. 1 is best for a disk with
+                          moving parts
       --json              Write one JSON object per line
   -q, --quiet             Write only errors to stderr
   -h, --help              Print help
