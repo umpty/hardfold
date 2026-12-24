@@ -148,6 +148,8 @@ pub struct Copy {
     pub stamp: Stamp,
     /// How many names the file has in total, also outside the scanned paths.
     pub links: u64,
+    /// How many of the links are temporary ones that the scan found.
+    pub(crate) temporary: u64,
     /// The space it takes on the disk, and no more than its size.
     pub space: u64,
 }
@@ -158,6 +160,7 @@ impl From<Entry> for Copy {
             paths: vec![entry.path],
             stamp: entry.stamp,
             links: entry.links,
+            temporary: entry.temporary,
             space: entry.space,
         }
     }
@@ -165,7 +168,11 @@ impl From<Entry> for Copy {
 
 impl Copy {
     pub(crate) fn has_names_elsewhere(&self) -> bool {
-        self.links > self.paths.len() as u64
+        self.lasting_links() > self.paths.len() as u64
+    }
+
+    pub(crate) fn lasting_links(&self) -> u64 {
+        self.links.saturating_sub(self.temporary)
     }
 
     /// The space that replacing every known name frees.

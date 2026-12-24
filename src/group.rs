@@ -17,6 +17,9 @@ use crate::scan::Entry;
 const PREFIX: u64 = 16 * 1024;
 pub(crate) const BLOCK: usize = 128 * 1024;
 
+/// How often a file is read when others keep adding links to it.
+const ATTEMPTS: usize = 5;
+
 /// Two or more files with equal content.
 #[derive(Debug, Clone)]
 pub struct Group {
@@ -124,7 +127,9 @@ fn copies(mut entries: Vec<Entry>) -> Vec<Copy> {
 /// On a file system that ignores case, one name can be given twice. The file then
 /// seems to have more names than it has links.
 fn drop_repeated_names(copy: &mut Copy) {
-    let links = usize::try_from(copy.links).unwrap_or(usize::MAX).max(1);
+    let links = usize::try_from(copy.lasting_links())
+        .unwrap_or(usize::MAX)
+        .max(1);
     if copy.paths.len() > links {
         let mut seen = HashSet::new();
         copy.paths.retain(|path| {
@@ -171,17 +176,36 @@ fn hashed(
     keys
 }
 
+/// Only the change time shows an edit that leaves the modification time as it was,
+/// and a new or removed link changes it too. So the file is read once more when
+/// that is all that changed.
 fn hash(
     copy: &Copy,
     limit: Option<u64>,
     buffer: &mut [u8],
     progress: &Progress,
 ) -> Result<Hash, Problem> {
+    for _ in 0..ATTEMPTS {
+        if let Some(hash) = hash_once(copy, limit, buffer, progress)? {
+            return Ok(hash);
+        }
+    }
+    Err(copy.changed())
+}
+
+/// Returns nothing when the file was touched meanwhile.
+fn hash_once(
+    copy: &Copy,
+    limit: Option<u64>,
+    buffer: &mut [u8],
+    progress: &Progress,
+) -> Result<Option<Hash>, Problem> {
     let file = copy.open()?;
     let read_error = |source| Problem::Read {
         path: copy.paths[0].to_path_buf(),
         source,
     };
+    let stamp = current_stamp(&file).map_err(read_error)?;
     let mut hasher = Hasher::new();
     let mut left = limit.unwrap_or(u64::MAX).min(copy.stamp.size);
     while left > 0 {
@@ -194,12 +218,8 @@ fn hash(
         progress.add_bytes(count);
         left -= count as u64;
     }
-    let stamp = current_stamp(&file).map_err(read_error)?;
-    if stamp.is_same_except_links(&copy.stamp) {
-        Ok(hasher.finalize())
-    } else {
-        Err(copy.changed())
-    }
+    let is_untouched = current_stamp(&file).map_err(read_error)? == stamp;
+    Ok(is_untouched.then(|| hasher.finalize()))
 }
 
 pub(crate) fn read(file: &OwnedFd, buffer: &mut [u8]) -> io::Result<usize> {
@@ -213,7 +233,13 @@ pub(crate) fn read(file: &OwnedFd, buffer: &mut [u8]) -> io::Result<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
     use super::*;
+    use crate::file::FilePath;
 
     #[test]
     fn keeps_only_what_is_there_more_than_once() {
@@ -221,5 +247,47 @@ mod tests {
         assert_eq!(repeated(items), [(1, 1), (1, 5), (3, 0), (3, 2), (3, 4)]);
         assert_eq!(repeated::<u8>(Vec::new()), []);
         assert_eq!(repeated(vec![(1, 0)]), []);
+    }
+
+    /// Only the change time shows such an edit. The first and the last byte are never
+    /// both an x.
+    #[test]
+    fn never_mixes_two_states_of_a_file() {
+        const SIZE: usize = 1 << 20;
+        let directory = tempfile::TempDir::new().unwrap();
+        let mut content = vec![b'x'; SIZE];
+        let mixed = blake3::hash(&content);
+        content[0] = b'z';
+        std::fs::write(directory.path().join("file"), &content).unwrap();
+        let path = FilePath::new(directory.path().into(), "file".into());
+        let file = File::options()
+            .write(true)
+            .open(path.to_path_buf())
+            .unwrap();
+        let copy = path.copy().unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        let is_done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let last = SIZE as u64 - 1;
+                let edits = [[(b"y", last), (b"x", 0)], [(b"z", 0), (b"x", last)]];
+                for edit in edits.into_iter().cycle() {
+                    for (byte, offset) in edit {
+                        file.write_all_at(byte, offset).unwrap();
+                    }
+                    file.set_modified(modified).unwrap();
+                    if is_done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            });
+            let is_mixed = (0..30).any(|_| {
+                let hash = hash(&copy, None, &mut [0; 64], &Progress::default());
+                hash.is_ok_and(|hash| hash == mixed)
+            });
+            is_done.store(true, Ordering::Relaxed);
+            assert!(!is_mixed);
+        });
     }
 }

@@ -274,15 +274,15 @@ impl Redundant {
         let target = self.target.copy().map_err(|_| changed())?;
         let leftover = Opened::new(&leftover)?;
         let target = Opened::new(&target)?.synced()?;
-        if !leftover.stamp.is_same_file(&target.stamp) {
+        let is_same_file = leftover.stamp.is_same_file(&target.stamp);
+        if !is_same_file {
             match Comparer::new().is_equal(&leftover, &target, progress, should_stop)? {
                 Some(true) => {}
                 Some(false) => return Err(changed()),
                 None => return Ok(Removed::No),
             }
         }
-        let is_expected = leftover.is_untouched_except_links()
-            && target.is_untouched_except_links()
+        let is_expected = (is_same_file || leftover.is_untouched() && target.is_untouched())
             && leftover.is_named(&leftover.directory, &self.path.name)
             && target.is_named(&target.directory, &self.target.name);
         if !is_expected {

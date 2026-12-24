@@ -5,7 +5,6 @@ use std::path::Path;
 use tempfile::TempDir;
 
 use super::*;
-use crate::file::{Copy, FilePath};
 use crate::scan::{Filter, scan};
 
 const OLD: &str = "equal content";
@@ -24,9 +23,11 @@ fn replace_while(
     let copies = ["keep", "duplicate"].map(|name| copy(&directory.path().join(name)));
     let mut keep = Opened::new(&copies[0]).unwrap();
     let mut duplicate = Opened::new(&copies[1]).unwrap();
-    let run = Run::new();
+    let names = Names::new();
     let path = &copies[1].paths[0];
-    let result = replace(&mut keep, &mut duplicate, path, &run, |now| {
+    let tried = try_exchange(&mut keep, &mut duplicate, path, &names);
+    assert_eq!(tried.unwrap(), Replaced::Yes);
+    let result = replace(&mut keep, &mut duplicate, path, 1, &names, |now| {
         if now == moment {
             interfere(directory.path());
         }
@@ -51,6 +52,7 @@ fn copy(path: &Path) -> Copy {
         paths: vec![entry.path.clone()],
         stamp: entry.stamp,
         links: entry.links,
+        temporary: 0,
         space: entry.space,
     }
 }
@@ -397,8 +399,17 @@ fn starts_a_new_file_when_the_kept_one_is_full() {
     );
 }
 
-#[test]
-fn goes_on_with_the_others_when_one_duplicate_changes() {
+/// Changes a file and sets its old modification time again.
+fn edit_secretly(path: &Path, content: &str) {
+    let modified = fs::metadata(path).unwrap().modified().unwrap();
+    fs::write(path, content).unwrap();
+    let file = File::options().write(true).open(path).unwrap();
+    file.set_modified(modified).unwrap();
+}
+
+/// Links `second`, which is also called `third`, to `keep` after `interfere` was
+/// called between the comparison and the link. Returns the problem.
+fn link_after(interfere: impl Fn(&Path)) -> (TempDir, Option<Problem>) {
     let directory = TempDir::new().unwrap();
     let path = |name: &str| directory.path().join(name);
     for name in ["keep", "second"] {
@@ -408,7 +419,7 @@ fn goes_on_with_the_others_when_one_duplicate_changes() {
     let [keep, mut second, third] = ["keep", "second", "third"].map(|name| copy(&path(name)));
     second.paths.extend(third.paths);
     let progress = Progress::default();
-    let (events, received) = mpsc::sync_channel(QUEUE);
+    let (events, _received) = mpsc::sync_channel(QUEUE);
     let worker = Worker {
         comparer: Comparer::new(),
         progress: &progress,
@@ -416,15 +427,93 @@ fn goes_on_with_the_others_when_one_duplicate_changes() {
         events,
         run: &Run::new(),
     };
-    let mut kept = Opened::new(&keep).unwrap();
+    let mut keep = Opened::new(&keep).unwrap();
     let duplicate = Opened::new(&second).unwrap();
-    save_by_rename(&path("second"));
-    assert!(worker.link_copy(&mut kept, duplicate));
-    assert!(kept.is_untouched());
-    let events: Vec<_> = received.try_iter().collect();
-    assert!(matches!(events[0], Event::Failed(Problem::Changed { .. })));
-    assert!(matches!(events[1], Event::Linked { .. }));
-    assert_eq!(events.len(), 2);
-    let expected = files(&[("keep", OLD), ("second", NEW), ("third", OLD)]);
+    interfere(directory.path());
+    let problem = worker.link_copy(&mut keep, duplicate).err();
+    drop(keep);
+    (directory, problem)
+}
+
+#[test]
+fn sees_an_edit_that_keeps_the_modification_time() {
+    let (directory, problem) = link_after(|directory| edit_secretly(&directory.join("third"), NEW));
+    assert!(matches!(problem, Some(Problem::Changed { .. })));
+    let expected = files(&[("keep", OLD), ("second", NEW), ("third", NEW)]);
     assert_eq!(contents(&directory), expected);
+
+    let (directory, problem) = link_after(|directory| edit_secretly(&directory.join("keep"), NEW));
+    assert!(matches!(problem, Some(Problem::Changed { .. })));
+    let expected = files(&[("keep", NEW), ("second", OLD), ("third", OLD)]);
+    assert_eq!(contents(&directory), expected);
+}
+
+#[test]
+fn leaves_a_file_alone_that_got_another_name() {
+    let (directory, problem) = link_after(|directory| {
+        fs::hard_link(directory.join("second"), directory.join("fourth")).unwrap();
+    });
+    assert!(matches!(problem, Some(Problem::Changed { .. })));
+    let inode = |name: &str| copy(&directory.path().join(name)).stamp.inode;
+    assert_eq!(inode("second"), inode("fourth"));
+    assert_eq!(inode("third"), inode("fourth"));
+
+    let directory = TempDir::new().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    for name in ["keep", "second"] {
+        fs::write(path(name), OLD).unwrap();
+    }
+    let [keep, second] = ["keep", "second"].map(|name| copy(&path(name)));
+    fs::hard_link(path("second"), path("later")).unwrap();
+    let class = Class {
+        keep,
+        duplicates: vec![second],
+    };
+    let mut problems = 0;
+    link(
+        &[class],
+        NonZeroUsize::MIN,
+        &Progress::default(),
+        &|| false,
+        |event| {
+            assert!(matches!(event, Event::Failed(Problem::Changed { .. })));
+            problems += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(problems, 1);
+    let inode = |name: &str| copy(&path(name)).stamp.inode;
+    assert_eq!(inode("second"), inode("later"));
+    assert_ne!(inode("second"), inode("keep"));
+}
+
+#[test]
+fn goes_on_with_the_others_when_one_duplicate_changes() {
+    let directory = TempDir::new().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    for name in ["keep", "second", "third"] {
+        fs::write(path(name), OLD).unwrap();
+    }
+    let [keep, second, third] = ["keep", "second", "third"].map(|name| copy(&path(name)));
+    fs::hard_link(path("second"), path("later")).unwrap();
+    let class = Class {
+        keep,
+        duplicates: vec![second, third],
+    };
+    let mut linked = Vec::new();
+    link(
+        &[class],
+        NonZeroUsize::MIN,
+        &Progress::default(),
+        &|| false,
+        |event| {
+            if let Event::Linked { path, .. } = event {
+                linked.push(path.name.clone());
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(linked, ["third"]);
 }

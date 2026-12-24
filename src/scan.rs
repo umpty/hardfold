@@ -32,6 +32,8 @@ pub struct Entry {
     pub path: FilePath,
     pub stamp: Stamp,
     pub links: u64,
+    /// How many of the links are temporary ones that the scan found.
+    pub(crate) temporary: u64,
     /// The space it takes on the disk, and no more than its size.
     pub space: u64,
 }
@@ -122,7 +124,7 @@ pub fn scan(
             scan.add(path, &metadata);
         }
     }
-    scan.leave_out_links_of_leftovers();
+    scan.count_links_of_leftovers();
     Ok(scan)
 }
 
@@ -138,7 +140,7 @@ impl Scan {
     }
 
     /// A temporary link does not stay, so it is not a name that a file has elsewhere.
-    fn leave_out_links_of_leftovers(&mut self) {
+    fn count_links_of_leftovers(&mut self) {
         self.leftovers.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let mut counts: HashMap<_, u64> = HashMap::new();
         for leftover in &self.leftovers {
@@ -146,7 +148,7 @@ impl Scan {
         }
         for entry in &mut self.entries {
             if let Some(count) = counts.get(&entry.stamp.id()) {
-                entry.links = entry.links.saturating_sub(*count);
+                entry.temporary = *count;
             }
         }
     }
@@ -171,6 +173,7 @@ pub(crate) fn entry(path: FilePath, metadata: &Metadata) -> Entry {
         path,
         stamp: Stamp::from(metadata),
         links: metadata.nlink(),
+        temporary: 0,
         space: metadata.size().min(metadata.blocks().saturating_mul(512)),
     }
 }

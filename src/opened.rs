@@ -5,7 +5,7 @@ use std::os::fd::OwnedFd;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use rustix::fs::{AtFlags, statat};
+use rustix::fs::{AtFlags, fstat, statat};
 use rustix::io::Errno;
 
 use crate::attributes::Attributes;
@@ -89,6 +89,11 @@ impl<'a> Opened<'a> {
         is_same.then_some(stamp)
     }
 
+    /// How many links the file has now.
+    pub(crate) fn links(&self) -> Result<u64, Errno> {
+        Ok(widen(fstat(&self.file)?.st_nlink))
+    }
+
     /// Whether `name` in `directory` is this file.
     pub(crate) fn is_named(&self, directory: &OwnedFd, name: &OsStr) -> bool {
         statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
@@ -122,6 +127,11 @@ impl<'a> Opened<'a> {
     }
 }
 
+/// The type of the count differs per platform.
+fn widen(links: impl Into<u64>) -> u64 {
+    links.into()
+}
+
 /// Compares files byte by byte.
 pub(crate) struct Comparer {
     left: Vec<u8>,
@@ -137,7 +147,7 @@ impl Comparer {
     }
 
     /// Whether two files have the same bytes and attributes. Returns nothing when it
-    /// was asked to stop.
+    /// was asked to stop. The answer holds for as long as both are untouched.
     pub(crate) fn is_equal(
         &mut self,
         a: &Opened,
