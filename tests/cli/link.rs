@@ -1,8 +1,7 @@
-use std::fs::{self, File, FileTimes, Permissions};
+use std::fs::{self, File, Permissions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::process::Stdio;
-use std::time::{Duration, SystemTime};
 
 use crate::common::{Tree, is_root};
 use rustix::process::{Pid, Signal, kill_process};
@@ -10,14 +9,8 @@ use rustix::process::{Pid, Signal, kill_process};
 /// `new` and `old` are equal, and `old` was modified first.
 fn pair() -> Tree {
     let tree = Tree::new(&[("new", "text"), ("old", "text"), ("other", "none")]);
-    age(&tree, "old", 1000);
+    tree.age("old", 1000);
     tree
-}
-
-fn age(tree: &Tree, path: &str, seconds: u64) {
-    let time = SystemTime::now() - Duration::from_secs(seconds);
-    let file = File::options().read(true).open(tree.path(path)).unwrap();
-    file.set_times(FileTimes::new().set_modified(time)).unwrap();
 }
 
 fn names(tree: &Tree) -> Vec<String> {
@@ -115,7 +108,7 @@ fn replaces_every_name_and_counts_the_space_once() {
 #[test]
 fn prefers_the_copy_with_names_elsewhere() {
     let tree = Tree::new(&[("in/a", "text"), ("in/b", "text"), ("other", "none")]);
-    age(&tree, "in/a", 1000);
+    tree.age("in/a", 1000);
     fs::hard_link(tree.path("in/b"), tree.path("outside")).unwrap();
     let run = tree.run(&["link", "--yes", "in"]);
     assert_eq!(run.stdout, "linked in/a to in/b\n");
@@ -243,7 +236,7 @@ fn reports_a_directory_it_cannot_write_to_and_goes_on() {
     let tree = Tree::new(&[("a", "text"), ("b", "text"), ("closed/c", "text")]);
     fs::set_permissions(tree.path("closed"), Permissions::from_mode(0o500)).unwrap();
     for (name, seconds) in [("a", 30), ("closed/c", 20), ("b", 10)] {
-        age(&tree, name, seconds);
+        tree.age(name, seconds);
     }
     let run = tree.run(&["link", "--yes", "--quiet", "."]);
     fs::set_permissions(tree.path("closed"), Permissions::from_mode(0o700)).unwrap();

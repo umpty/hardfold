@@ -1,7 +1,8 @@
-use std::fs;
+use std::fs::{self, File, FileTimes};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, SystemTime};
 
 use tempfile::TempDir;
 
@@ -27,6 +28,13 @@ impl Tree {
         let path = self.path(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
+    }
+
+    /// Makes a file look as if it was modified `seconds` ago.
+    pub(crate) fn age(&self, path: &str, seconds: u64) {
+        let time = SystemTime::now() - Duration::from_secs(seconds);
+        let file = File::open(self.path(path)).unwrap();
+        file.set_times(FileTimes::new().set_modified(time)).unwrap();
     }
 
     pub(crate) fn inode(&self, path: impl AsRef<Path>) -> u64 {

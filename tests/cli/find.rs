@@ -77,6 +77,7 @@ fn counts_no_space_for_a_copy_with_a_name_elsewhere() {
 #[test]
 fn examines_a_file_once_when_paths_overlap() {
     let tree = Tree::new(&[("a/x", "text"), ("a/b/y", "text")]);
+    tree.age("a/x", 1000);
     symlink("a", tree.path("link")).unwrap();
     let run = tree.run(&[
         "find",
