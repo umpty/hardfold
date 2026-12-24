@@ -1,0 +1,36 @@
+---
+source: tests/cli/help.rs
+expression: "String::from_utf8(output.stdout).unwrap()"
+---
+List groups of files with equal content
+
+Usage: hardfold find [OPTIONS] <PATH>...
+
+Arguments:
+  <PATH>...  Directories and files to examine
+
+Options:
+      --min-size <SIZE>   Leave out files smaller than this, such as 4096, 64K
+                          or 1M. Empty files are always left out [default: 1]
+      --exclude <NAME>    Leave out files and directories with this name. * and
+                          ? are wildcards
+      --threads <NUMBER>  Files to read at the same time, by default two per
+                          processor. 1 is best for a disk with moving parts
+      --json              Write one JSON object per line
+  -q, --quiet             Write only errors to stderr
+  -h, --help              Print help
+
+Files with equal content are listed together, the group with the most space to
+gain first. A group starts with the file that linking would keep: one with
+another name outside the paths, otherwise the oldest.
+
+With --json every line is one group:
+  size         size of one file in bytes
+  reclaimable  bytes that linking would free at most. Files with other
+               attributes are left alone, see link --dry-run
+  files        path, device and inode of every file. Files with the same device
+               and inode are hard links already. path_hex is added when a path
+               is not UTF-8 and holds its exact bytes
+
+Example:
+  hardfold find --min-size 1M --exclude .git ~/Pictures

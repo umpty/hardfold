@@ -8,16 +8,8 @@ Not released yet.
 
 ## Install and update
 
-Linux and macOS:
-
 ```sh
 curl -fsSL https://raw.githubusercontent.com/umpty/install/main/install.sh | sh -s -- hardfold
-```
-
-Windows:
-
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/umpty/install/main/install.ps1))) -Name hardfold
 ```
 
 Run the same command again to update. With Homebrew: `brew install umpty/tap/hardfold` and `brew upgrade`.
@@ -25,8 +17,63 @@ Run the same command again to update. With Homebrew: `brew install umpty/tap/har
 ## Usage
 
 ```sh
-hardfold
+hardfold find Pictures
 ```
+
+```
+3 files of 2.3 MiB, 4.7 MiB reclaimable
+  Pictures/2019/beach.jpg
+  Pictures/backup/beach.jpg
+  Pictures/phone/IMG_2041.jpg
+```
+
+Nothing is changed. To see what linking would do, and then do it:
+
+```sh
+hardfold link --dry-run Pictures
+hardfold link Pictures
+```
+
+`link` asks before it starts. In a script, `--yes` answers. More examples:
+
+```sh
+hardfold find --min-size 1M --exclude .git --exclude '*.tmp' .
+hardfold find --json /srv/backup
+hardfold link --yes --quiet /srv/backup
+```
+
+`hardfold help find` and `hardfold help link` describe every option and the JSON output. `hardfold completions <shell>` prints a completion script and `hardfold man` the manual page.
+
+### What makes linking safe
+
+- Both files are compared byte by byte immediately before they are linked.
+- The new link and the duplicate exchange names in one step, so the name exists at every moment. The replaced file is then checked once more, and put back if it changed.
+- Files with another owner, permissions, flags, access control list or extended attributes are left alone, and the output says so:
+
+  ```
+  left alone Pictures/backup/hill.jpg with other permissions than Pictures/2019/hill.jpg
+  ```
+
+- Symbolic links are not followed, other file systems are not entered, and empty files are left out.
+
+### What to know about hard links
+
+- Linked files are one file with several names. A program that changes the file in place changes it under each name. Most editors write a new file instead, which ends the link.
+- They share one modification time, that of the oldest copy. `--same-time` links only files that agree on it.
+- A program that has a file open for writing while it is replaced goes on writing to the replaced one. Do not link files that are in use, such as databases and logs.
+- After `kill -9` or a power failure, files named `.hardfold-` and two numbers can remain. The next `hardfold link` removes each one whose content it finds under another name, and tells you about any other.
+
+### Speed
+
+On an Apple M4 Max, 100,000 files of 4.1 GB in total, most of them in the cache, best of three on a busy machine:
+
+| | Time | Memory |
+|---|---|---|
+| hardfold find | 4.6 s | 126 MB |
+| fclones 0.35 | 5.1 s | 73 MB |
+| jdupes 1.31 | 20.6 s, one run | 23 MB |
+
+For a few large files that are in the cache, fclones is about four times faster, because hardfold uses a cryptographic hash. On a disk with moving parts use `--threads 1`.
 
 ## Development
 
@@ -34,7 +81,7 @@ hardfold
 make check
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md). `cargo bench` measures the budgets in [docs/brief.md](docs/brief.md).
 
 ## License
 

@@ -1,0 +1,79 @@
+//! What can go wrong with one file, and what the user should know about.
+
+use std::io;
+use std::path::PathBuf;
+
+/// Why one file or directory could not be examined or linked.
+#[derive(Debug, thiserror::Error)]
+pub enum Problem {
+    #[error("cannot read {}: {source}", escape(.path))]
+    Read { path: PathBuf, source: io::Error },
+    #[error("cannot link {}: {source}", escape(.path))]
+    Link { path: PathBuf, source: io::Error },
+    #[error("cannot remove {}: {source}", escape(.path))]
+    Remove { path: PathBuf, source: io::Error },
+    #[error("{} was left behind by a run that was killed, and no other file is known to have its content. Look at it before removing it", escape(.path))]
+    Unique { path: PathBuf },
+    #[error("{} changed during the run and was left alone", escape(.path))]
+    Changed { path: PathBuf },
+    #[error("{} holds a file that was replaced and changed at that moment, or a temporary link. Look at it before removing it: {source}", escape(.path))]
+    Leftover { path: PathBuf, source: io::Error },
+}
+
+/// Something that was skipped on purpose.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Note {
+    #[error("skipped {}: another file system. Name it as a path to include it", escape(.0))]
+    OtherFileSystem(PathBuf),
+    #[error("skipped {}: stored in the cloud and not on this disk", escape(.0))]
+    NotOnDisk(PathBuf),
+    #[error("skipped {}: a temporary link of a run that is not finished", escape(.0))]
+    InUse(PathBuf),
+    #[error("skipped {}: left behind by a run that was killed. hardfold link removes it", escape(.0))]
+    Leftover(PathBuf),
+}
+
+/// Writes a path so that no name can break a line or control a terminal.
+///
+/// Control characters, characters that reorder text and bytes that are not
+/// UTF-8 are written as escapes, and a backslash is doubled so that the result
+/// is unambiguous.
+pub fn escape(path: impl AsRef<std::path::Path>) -> String {
+    use std::fmt::Write;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut text = String::new();
+    for chunk in path.as_ref().as_os_str().as_bytes().utf8_chunks() {
+        for character in chunk.valid().chars() {
+            if character == '\\' || character.is_control() || reorders_text(character) {
+                text.extend(character.escape_default());
+            } else {
+                text.push(character);
+            }
+        }
+        for byte in chunk.invalid() {
+            let _ = write!(text, "\\x{byte:02x}");
+        }
+    }
+    text
+}
+
+fn reorders_text(character: char) -> bool {
+    matches!(character, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn escapes_what_a_terminal_would_obey() {
+        assert_eq!(escape("plain name é"), "plain name é");
+        assert_eq!(escape("a\nb\u{1b}[31m"), "a\\nb\\u{1b}[31m");
+        assert_eq!(escape("back\\slash"), "back\\\\slash");
+        assert_eq!(escape("\u{202e}gpj.exe"), "\\u{202e}gpj.exe");
+        assert_eq!(escape(OsStr::from_bytes(b"a\xffb")), "a\\xffb");
+    }
+}
