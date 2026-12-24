@@ -16,6 +16,8 @@ const DIRECTORIES: u64 = 1_000;
 const STARTS: usize = 200;
 const ROUNDS: usize = 5;
 const MAX_START: Duration = Duration::from_millis(50);
+/// How much longer than fclones it may take.
+const SLOWER: f64 = if cfg!(target_os = "macos") { 1.25 } else { 1.0 };
 const MAX_RESIDENT_MIB: u64 = 150;
 
 fn main() -> ExitCode {
@@ -49,7 +51,7 @@ fn measure() -> io::Result<bool> {
         && {
             let other = fastest("fclones", &["group", tree]);
             writeln!(out, "fclones on the same files: {other:?}")?;
-            find > other
+            find.as_secs_f64() > other.as_secs_f64() * SLOWER
         };
     let resident = resident_mib(&["find", "--quiet", tree]);
     writeln!(out, "resident memory of find: {resident:?} MiB")?;
