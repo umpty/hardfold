@@ -4,8 +4,6 @@
 
 Finds duplicate files in directory trees and safely replaces them by hard links.
 
-Not released yet.
-
 ## Install and update
 
 ```sh
@@ -68,13 +66,13 @@ hardfold link --yes --quiet /srv/backup
 
 ### Speed
 
-On an Apple M4 Max, 100,000 files of 4.1 GB in total, most of them in the cache, best of three on a busy machine:
+100,000 files of 2.2 GB in total, most of them in the cache, on an Apple M4 Max. Median of ten runs or more in turns, on macOS while the machine was busy with other work:
 
-| | Time | Memory |
-|---|---|---|
-| hardfold find | 4.6 s | 126 MB |
-| fclones 0.35 | 5.1 s | 73 MB |
-| jdupes 1.31 | 20.6 s, one run | 23 MB |
+| | Linux | macOS | Memory on macOS |
+|---|---|---|---|
+| hardfold find | 0.44 s | 3.6 s | 89 MB |
+| fclones 0.35 | 1.7 s | 3.2 s | 74 MB |
+| jdupes 1.31, one run | | 11.8 s | 19 MB |
 
 For a few large files that are in the cache, fclones is about four times faster, because hardfold uses a cryptographic hash. On a disk with moving parts use `--threads 1`.
 

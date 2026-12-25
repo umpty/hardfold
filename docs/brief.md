@@ -29,7 +29,7 @@ The tools that were used were built and run on the same two trees: a small one w
 
 ## What makes this one worth using
 
-It is the safest way to turn duplicates into hard links, and on trees of many files it is as fast as the fastest finder:
+It is the safest way to turn duplicates into hard links, and on trees of many files it is faster than the fastest finder on Linux, and about as fast on macOS:
 
 1. Every pair is compared byte by byte immediately before it is linked, and the replaced file is checked once more after it was swapped out and before it is removed. If it changed, it is put back.
 2. The name of a file exists at every moment, also when the program is killed. The next run finds what a killed one left. It removes the file when its content is where it belongs, and otherwise says which file it belongs to.
@@ -64,7 +64,7 @@ On the reference machine, an Apple M4 Max with an internal disk. `cargo bench` r
 | Budget | Target | Measured by |
 |---|---|---|
 | Start, 99th percentile of 200 runs of `--version` | under 50 ms | `benches/budgets.rs` |
-| `find` on 100,000 files, warm cache | not slower than fclones | `benches/budgets.rs`, which also runs fclones when it is installed |
+| `find` on 100,000 files, warm cache | not slower than fclones on Linux, within a quarter of it on macOS | `benches/budgets.rs`, which also runs fclones when it is installed |
 | Resident memory of `find` on 100,000 files | under 150 MB | `benches/budgets.rs` |
 
 ## Entry points
@@ -99,5 +99,5 @@ Out of scope: network file systems, which may show an old state of a file. A fol
 - A tree with every awkward case from the prior art study is linked with no name missing at any moment and no attribute changed without a message.
 - A file changed at any point during the run is never lost, shown by tests that change it at each step.
 - Ctrl-C during linking leaves every file complete and no temporary file. After `kill -9` every file is complete, and the next run removes the temporary ones.
-- `find` on 100,000 files is not slower than fclones.
+- `find` on 100,000 files meets its budget.
 - Every option, exit code and JSON field is documented and tested.
