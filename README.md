@@ -66,15 +66,7 @@ hardfold link --yes --quiet /srv/backup
 
 ### Speed
 
-100,000 files of 2.2 GB in total, most of them in the cache, on an Apple M4 Max. Median of ten runs or more in turns, on macOS while the machine was busy with other work:
-
-| | Linux | macOS | Memory on macOS |
-|---|---|---|---|
-| hardfold find | 0.44 s | 3.6 s | 89 MB |
-| fclones 0.35 | 1.7 s | 3.2 s | 74 MB |
-| jdupes 1.31, one run | | 11.8 s | 19 MB |
-
-For a few large files that are in the cache, fclones is about four times faster, because hardfold uses a cryptographic hash. On a disk with moving parts use `--threads 1`.
+100,000 files of 2.2 GB in total take a few seconds or less when they are in the cache. For a few large files that are in the cache, a tool such as fclones is faster, because hardfold uses a cryptographic hash. On a disk with moving parts use `--threads 1`.
 
 ## Development
 
